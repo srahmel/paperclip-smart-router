@@ -41,7 +41,7 @@ Discovery date: 2026-12-10. This public document describes the Paperclip platfor
 
 - Plugin events: `agent.run.*`, with core read access to `heartbeat_runs`
 - Plugin state (instance scope) and plugin database namespace with migrations
-- Plugin jobs, data and actions, agent tools, `ui.page`, `ui.sidebar` and `ui.dashboardWidget` slots
+- Plugin jobs, data and actions, agent tools, a `companySettingsPage` slot (Company Settings → Smart Router) and a `ui.dashboardWidget` slot
 - Paperclip REST API called from the plugin UI with the board user's own session
 
 ## Gap analysis

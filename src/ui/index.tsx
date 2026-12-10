@@ -72,17 +72,9 @@ function Status({ provider }: { provider: Provider }) {
   return <span className={`sr-pill ${tone}`}><span className="sr-dot" aria-hidden="true" />{text}</span>;
 }
 
-export function RouterSidebar() {
-  const navigation = useHostNavigation();
-  return (
-    <a {...navigation.linkProps(ROUTE)} className="flex items-center gap-2 rounded-md px-3 py-2 text-sm hover:bg-accent">
-      <span aria-hidden="true">⇄</span>Smart Router
-    </a>
-  );
-}
-
 export function RouterWidget() {
   const { companyId } = useHostContext();
+  const navigation = useHostNavigation();
   const { data, error } = usePluginData<Overview>("overview", companyId ? { companyId } : undefined);
   if (!companyId) return null;
   if (error) return <div className="sr-error">Smart Router status unavailable.</div>;
@@ -98,6 +90,7 @@ export function RouterWidget() {
         </div>
       ))}
       <div className="sr-muted">{pending ? `${pending} agent(s) have a routing recommendation.` : "No routing action needed."}</div>
+      <a {...navigation.linkProps(`/company/settings/${ROUTE}`)} className="sr-muted">Open Smart Router settings</a>
     </div>
   );
 }

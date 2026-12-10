@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0 – 2026-12-11
+
+- Moved the Smart Router page to **Company Settings → Smart Router** (`/company/settings/smart-router`) and removed the workspace page and sidebar link. The dashboard widget links to the new place.
+- The plugin now requests `instance.settings.register` instead of `ui.page.register` and `ui.sidebar.register`. Because it adds a capability, Paperclip requires a soft uninstall and reinstall to upgrade; plugin data is kept.
+
 ## 0.4.1 – 2026-12-11
 
 - A key that Paperclip rejects now shows the same clear message when a switch is pending, not only during the background check. It says to use a Paperclip board API key, not a provider key.

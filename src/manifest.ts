@@ -40,8 +40,7 @@ const manifest: PaperclipPluginManifestV1 = {
     "activity.log.write",
     "secrets.read-ref",
     "agent.tools.register",
-    "ui.page.register",
-    "ui.sidebar.register",
+    "instance.settings.register",
     "ui.dashboardWidget.register",
   ],
   entrypoints: { worker: "./dist/worker.js", ui: "./dist/ui" },
@@ -128,8 +127,8 @@ const manifest: PaperclipPluginManifestV1 = {
   ],
   ui: {
     slots: [
-      { type: "page", id: "smart-router", displayName: "Smart Router", routePath: ROUTE, exportName: "RouterPage" },
-      { type: "sidebar", id: "smart-router-link", displayName: "Smart Router", exportName: "RouterSidebar" },
+      // Lives under Company Settings: it is an admin tool, not a daily workspace page.
+      { type: "companySettingsPage", id: "smart-router", displayName: "Smart Router", routePath: ROUTE, exportName: "RouterPage" },
       { type: "dashboardWidget", id: "smart-router-status", displayName: "Provider status", exportName: "RouterWidget" },
     ],
   },
