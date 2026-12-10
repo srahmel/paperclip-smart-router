@@ -1,3 +1,4 @@
+import { loginCheckReliable } from "./cli.ts";
 import { commit as commitBudget, parseBudget, pruneBudget, release as releaseBudget, reserve, spend, type BudgetState } from "./budget.ts";
 import { classifyRunFailure, type RunFailureInput } from "./classify.ts";
 import { ConfigError, modelOf, parseConfig, providerForAgent } from "./config.ts";
@@ -164,8 +165,12 @@ export class RouterService {
       for (const provider of config.providers.filter((p) => p.adapterType === adapterType && p.authType === "cli_subscription" && !p.configIncludes)) {
         const profile = profileState(state, provider.subscriptionProfile);
         const before = profile.auth;
-        if (signal === "absent" && before !== "missing") profile.auth = "missing";
-        else if (signal === "present" && before === "missing") profile.auth = "unknown";
+        // Only a reliable check can block. For other CLIs real runs decide, and an
+        // older "missing" (set by earlier versions from an unreliable check) is lifted.
+        const reliable = loginCheckReliable(adapterType);
+        const absent = signal === "absent" && reliable;
+        if (absent && before !== "missing") profile.auth = "missing";
+        else if (before === "missing" && (signal === "present" || !reliable)) profile.auth = "unknown";
         else continue;
         profile.updatedAt = this.now().toISOString();
         changed.push(provider.id);

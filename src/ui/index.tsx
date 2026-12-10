@@ -1,7 +1,7 @@
 import { useHostContext, useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
 import { useEffect, useState, type ReactNode } from "react";
 import { listSecrets, pluginSettings, savePluginSettings, adapterList, adapterModels, loginSignal, testEnvironment, configurationRevision, latestRevisionId, patchAdapter, rollback, wake } from "./api.ts";
-import { isLocalCli, parseAdapterList, parseLoginSignal, summarizeEnvironmentTest, type AdapterInfo, type CliTestSummary, type LoginSignal } from "../core/cli.ts";
+import { isLocalCli, loginCheckReliable, parseAdapterList, parseLoginSignal, summarizeEnvironmentTest, type AdapterInfo, type CliTestSummary, type LoginSignal } from "../core/cli.ts";
 import { setField, setProviderField, toMinutes, toSeconds, toggleListItem } from "../core/form.ts";
 import { CAPABILITIES } from "../core/types.ts";
 import { hasPreference, moveItem, setAgentOverride, setDefaultChain, setTaskRules, type AgentOverride, type TaskRuleInput } from "../core/priority.ts";
@@ -298,11 +298,12 @@ function Providers({ data, onChanged }: { data: Overview; onChanged: () => void 
                   <td>
                     {!loginApplies ? <span className="sr-muted">—</span>
                       : !signal ? "…"
+                      : !loginCheckReliable(p.adapterType) && signal !== "present" ? <span className="sr-muted" title="Agent runs use the Claude login of this computer's user. Paperclip's checks cannot see it, so real runs decide.">checked by agent runs</span>
                       : <span className={signal === "absent" ? "sr-error" : ""}>{({ present: "signed in", absent: "not signed in", unknown: "unknown" } as const)[signal]}</span>}
                     {test === "running" && <div className="sr-muted">testing…</div>}
                     {test && test !== "running" && ("error" in test
                       ? <div className="sr-error">{test.error}</div>
-                      : <div className="sr-muted">test: installed {yesNo(test.installed)}, signed in {yesNo(test.signedIn)}, replied {test.replied === null ? "not tested" : yesNo(test.replied)}{test.usageLimited ? ", usage limit reached" : ""}{test.notes.map((n, i) => <div key={i}>{n}</div>)}</div>)}
+                      : <div className="sr-muted">test: installed {yesNo(test.installed)}, signed in {loginCheckReliable(p.adapterType) || test.signedIn ? yesNo(test.signedIn) : "not visible to the test"}, replied {test.replied === null ? "not tested" : yesNo(test.replied)}{test.usageLimited ? ", usage limit reached" : ""}{test.notes.map((n, i) => <div key={i}>{n}</div>)}</div>)}
                   </td>
                   <td className="sr-nowrap">
                     {p.resetAt ? `until ${fmt(p.resetAt)}` : p.cooldownUntil ? `skipped until ${fmt(p.cooldownUntil)}` : p.quota === "exhausted" ? "exhausted" : "—"}

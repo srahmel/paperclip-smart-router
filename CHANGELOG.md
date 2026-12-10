@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.1 – 2026-12-11
+
+- Claude works as a fallback without setup again. Local Claude runs use the host user's Claude login, which Paperclip's quick check and environment test cannot see, so those checks no longer block Claude; real runs decide. A block set by 0.7.0 is lifted automatically on the next check. Codex keeps its login check.
+- This reverts the Claude part of the 0.7.0 login change.
+
 ## 0.7.0 – 2026-12-11
 
 - **Settings tab is now a form**: switching mode, Paperclip API key, priorities, CLIs (on/off, capabilities, what every fallback needs), models, timing and limits, paid API budget. One save bar for everything; the full JSON is under a collapsed **Advanced** section.

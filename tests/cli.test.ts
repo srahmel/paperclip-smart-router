@@ -56,4 +56,11 @@ describe("CLI detection", () => {
     // "present" does not override an expired login reported by a real run.
     assert.deepEqual(await service.recordCliLogin("claude_local", "present", "u1"), []);
   });
+
+  it("never blocks Claude on Paperclip's login checks; real runs decide", async () => {
+    const { service } = await makeService();
+    assert.deepEqual(await service.recordCliLogin("claude_local", "absent", "u1"), []);
+    const claude = (await service.overview("c1", [])).providers.find((p) => p.id === "claude")!;
+    assert.notEqual(claude.auth, "missing");
+  });
 });

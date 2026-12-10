@@ -108,11 +108,10 @@ Disabling a provider only removes it from fallback selection. Agents that alread
 Open the **Providers** tab. One table shows each CLI's live state:
 
 - **Status** and **Limit**: what the router learned from Paperclip's runs, including cooldowns and reset times.
-- **Login**: Paperclip's quick login check. It reads local state only and describes the login that Paperclip agents use. A missing login stops the router from choosing that CLI as a fallback until a login is found again or a run succeeds on it.
-- **Full test**: Paperclip's environment test. It checks the command and the login and sends one small request, so it runs only after you confirm. A failed login there also blocks the CLI. When Paperclip skips the request (for example because the CLI version cannot use the configured model), the reason is shown.
+- **Login**: Paperclip's quick login check. It reads local state only. For Codex it sees the login that agent runs use, so a missing login stops the router from choosing Codex until a login is found again or a run succeeds.
+- **Full test**: Paperclip's environment test. It checks the command and the login and sends one small request, so it runs only after you confirm. When Paperclip skips the request, the reason is shown.
 
-> [!NOTE]
-> Paperclip runs agent CLIs in an isolated environment with their own configuration. A CLI login in your personal profile (for example `claude` signed in under your user account, or this desktop app's login) does **not** sign in Paperclip's agents. Sign Claude in for Paperclip with **Login to Claude Code** on a Claude Code agent's page, then run **Full test** again.
+Claude needs no setup here. Local Claude agent runs use the Claude login of the user who runs Paperclip (`~/.claude`). Paperclip's checks cannot see that login: the quick check looks only for a login stored in Paperclip, and the test runs Claude in a reduced environment. The router therefore shows "checked by agent runs" for Claude and lets real runs decide. A run that fails on the login blocks Claude as a fallback; the next successful run lifts the block.
 
 To install another CLI such as Gemini, install and sign in to it on the Paperclip host, then run **Full test** and enable its provider in Settings.
 
