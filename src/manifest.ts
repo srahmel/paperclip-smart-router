@@ -21,10 +21,11 @@ const manifest: PaperclipPluginManifestV1 = {
   version: pkg.version,
   displayName: "Smart Router",
   description:
-    "Detects subscription quota, rate-limit, authentication and availability failures from Paperclip runs, keeps shared provider cooldowns, recommends capability-compatible fallbacks and applies operator-confirmed provider switches through Paperclip's revisioned agent configuration.",
+    "Detects subscription quota, rate-limit, authentication and availability failures from Paperclip runs, keeps shared provider cooldowns, moves agents to the next model or CLI when a limit is reached (automatically or after confirmation) and returns them when the limit resets, always through Paperclip's revisioned agent configuration.",
   author: "srahmel",
   categories: ["automation", "ui"],
   capabilities: [
+    "companies.read",
     "agents.read",
     "issues.read",
     "issues.update",
@@ -37,12 +38,32 @@ const manifest: PaperclipPluginManifestV1 = {
     "database.namespace.write",
     "database.namespace.migrate",
     "activity.log.write",
+    "secrets.read-ref",
     "agent.tools.register",
     "ui.page.register",
     "ui.sidebar.register",
     "ui.dashboardWidget.register",
   ],
   entrypoints: { worker: "./dist/worker.js", ui: "./dist/ui" },
+  instanceConfigSchema: {
+    type: "object",
+    properties: {
+      paperclipApiBase: {
+        type: "string",
+        title: "Paperclip API address",
+        description: "Address of this Paperclip instance. Only 127.0.0.1, ::1 or localhost are accepted.",
+        default: "http://127.0.0.1:3100",
+      },
+      paperclipApiKey: {
+        type: "string",
+        format: "secret-ref",
+        title: "Paperclip API key for automatic switching",
+        description:
+          "A dedicated board API key stored as a Paperclip secret. Used only to change an agent's model or CLI, roll back to a recorded configuration and retry the interrupted run. Leave empty to keep switching manual.",
+      },
+    },
+    additionalProperties: false,
+  },
   database: {
     namespaceSlug: "smart_router",
     migrationsDir: "migrations",
@@ -52,8 +73,8 @@ const manifest: PaperclipPluginManifestV1 = {
     {
       jobKey: JOB_MAINTENANCE,
       displayName: "Provider cooldown maintenance",
-      description: "Reactivates providers whose cooldown expired and prunes bounded history. Sends no provider requests.",
-      schedule: "*/5 * * * *",
+      description: "Reactivates models and CLIs whose cooldown expired, applies pending automatic switches and prunes bounded history. Sends no provider requests.",
+      schedule: "* * * * *",
     },
   ],
   tools: [

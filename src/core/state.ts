@@ -1,6 +1,7 @@
 import type {
   FailureClassification,
   FailureRecord,
+  ModelLimit,
   ProfileState,
   ProviderConfig,
   ProviderState,
@@ -15,16 +16,27 @@ export function emptyState(): RouterState {
 export function parseState(raw: unknown): RouterState {
   if (!raw || typeof raw !== "object" || (raw as RouterState).schemaVersion !== 1) return emptyState();
   const s = raw as RouterState;
-  return {
-    schemaVersion: 1,
-    profiles: { ...(s.profiles ?? {}) },
-    providers: { ...(s.providers ?? {}) },
-    agents: { ...(s.agents ?? {}) },
-  };
+  const profiles: RouterState["profiles"] = {};
+  for (const [key, profile] of Object.entries(s.profiles ?? {})) profiles[key] = { ...profile, models: { ...(profile.models ?? {}) } };
+  const agents: RouterState["agents"] = {};
+  for (const [key, agent] of Object.entries(s.agents ?? {})) {
+    agents[key] = {
+      ...agent,
+      home: agent.home ?? null,
+      switches: (agent.switches ?? []).map((sw) => ({
+        ...sw,
+        fromModel: sw.fromModel ?? null,
+        toModel: sw.toModel ?? null,
+        appliedRevisionId: sw.appliedRevisionId ?? null,
+        automatic: sw.automatic ?? false,
+      })),
+    };
+  }
+  return { schemaVersion: 1, profiles, providers: { ...(s.providers ?? {}) }, agents };
 }
 
 export function profileState(state: RouterState, profile: string): ProfileState {
-  return (state.profiles[profile] ??= {
+  const p = (state.profiles[profile] ??= {
     profile,
     quota: "unknown",
     resetAt: null,
@@ -32,7 +44,10 @@ export function profileState(state: RouterState, profile: string): ProfileState 
     cooldownSource: null,
     auth: "unknown",
     updatedAt: null,
+    models: {},
   });
+  p.models ??= {};
+  return p;
 }
 
 export function providerState(state: RouterState, providerId: string): ProviderState {
@@ -56,9 +71,21 @@ const later = (a: string | null, b: string | null): string | null => {
 const plus = (now: Date, sec: number) => new Date(now.getTime() + sec * 1000).toISOString();
 
 /**
+ * A failure is charged to one model when the provider allows model failover
+ * and another configured model could still be tried. Otherwise it applies to
+ * the whole subscription. Nothing about the provider's real quota scope is
+ * assumed: if the next model fails the same way, it is charged as well.
+ */
+export function modelScope(provider: ProviderConfig, model: string | null | undefined): string | null {
+  if (!model || !provider.modelFailover) return null;
+  return provider.models.some((m) => m !== model) ? model : null;
+}
+
+/**
  * Applies a classified failure. Quota and authentication belong to the
- * subscription profile and are therefore shared by every agent and provider
- * that uses it; health and the circuit breaker belong to the provider.
+ * subscription profile (or one of its models) and are therefore shared by
+ * every agent and provider that uses it; health and the circuit breaker
+ * belong to the provider.
  */
 export function applyFailure(
   config: RouterConfig,
@@ -67,20 +94,38 @@ export function applyFailure(
   failure: FailureClassification,
   record: Omit<FailureRecord, "kind" | "at">,
   now: Date,
+  model: string | null = null,
 ): void {
   const nowIso = now.toISOString();
   const p = providerState(state, provider.id);
   const profile = profileState(state, provider.subscriptionProfile);
   const f = config.failover;
+  const scoped = modelScope(provider, model);
+
+  const limitModel = (m: string, status: ModelLimit["status"], resetAt: string | null, fallbackSec: number) => {
+    const existing = profile.models[m];
+    const until = resetAt ?? plus(now, fallbackSec);
+    profile.models[m] = {
+      model: m,
+      status,
+      resetAt: resetAt ?? null,
+      cooldownUntil: later(existing?.cooldownUntil ?? null, until)!,
+      cooldownSource: resetAt ? "provider" : "configured_default",
+      updatedAt: nowIso,
+    };
+  };
 
   if (failure.kind === "provider_wait") {
     // Paperclip is already waiting for a known reset; mirror it without counting a fault.
     if (failure.resetAt) {
-      profile.quota = "exhausted";
-      profile.resetAt = later(profile.resetAt, failure.resetAt);
-      profile.cooldownUntil = later(profile.cooldownUntil, failure.resetAt);
-      profile.cooldownSource = "provider";
-      profile.updatedAt = nowIso;
+      if (scoped) limitModel(scoped, "exhausted", failure.resetAt, 0);
+      else {
+        profile.quota = "exhausted";
+        profile.resetAt = later(profile.resetAt, failure.resetAt);
+        profile.cooldownUntil = later(profile.cooldownUntil, failure.resetAt);
+        profile.cooldownSource = "provider";
+        profile.updatedAt = nowIso;
+      }
     }
     return;
   }
@@ -88,11 +133,20 @@ export function applyFailure(
 
   p.lastFailure = { ...record, at: nowIso, kind: failure.kind };
   const windowStart = now.getTime() - f.circuitBreakerWindowSec * 1000;
-  p.recentFaults = [...p.recentFaults.filter((t) => Date.parse(t) >= windowStart), nowIso].slice(-20);
+  // A model-scoped quota is not a provider outage and must not open the circuit.
+  const countsAsFault = !(scoped && failure.kind === "quota_exhausted");
+  p.recentFaults = p.recentFaults.filter((t) => Date.parse(t) >= windowStart);
+  if (countsAsFault) p.recentFaults = [...p.recentFaults, nowIso].slice(-20);
 
   switch (failure.kind) {
     case "quota_exhausted":
     case "rate_limited": {
+      const sec = failure.kind === "quota_exhausted" ? f.unknownResetCooldownSec : f.rateLimitCooldownSec;
+      if (scoped) {
+        limitModel(scoped, failure.kind === "quota_exhausted" ? "exhausted" : "rate_limited", failure.resetAt, sec);
+        p.health = "degraded";
+        break;
+      }
       profile.quota = failure.kind === "quota_exhausted" ? "exhausted" : "rate_limited";
       if (failure.resetAt) {
         profile.resetAt = failure.resetAt;
@@ -101,7 +155,6 @@ export function applyFailure(
       } else {
         // Unknown reset stays unknown; only the router's own cooldown is set.
         profile.resetAt = null;
-        const sec = failure.kind === "quota_exhausted" ? f.unknownResetCooldownSec : f.rateLimitCooldownSec;
         profile.cooldownUntil = later(profile.cooldownUntil, plus(now, sec));
         profile.cooldownSource = "configured_default";
       }
@@ -121,7 +174,8 @@ export function applyFailure(
       break;
     case "model_unavailable":
       p.health = "degraded";
-      p.modelUnavailableUntil = later(p.modelUnavailableUntil, plus(now, f.modelUnavailableCooldownSec));
+      if (model) limitModel(model, "unavailable", null, f.modelUnavailableCooldownSec);
+      else p.modelUnavailableUntil = later(p.modelUnavailableUntil, plus(now, f.modelUnavailableCooldownSec));
       break;
     case "provider_transient":
       p.health = "degraded";
@@ -137,7 +191,7 @@ export function applyFailure(
 }
 
 /** A provider accepted work, so its allowance and health are restored. */
-export function applySuccess(state: RouterState, provider: ProviderConfig, now: Date): void {
+export function applySuccess(state: RouterState, provider: ProviderConfig, now: Date, model: string | null = null): void {
   const nowIso = now.toISOString();
   const p = providerState(state, provider.id);
   const profile = profileState(state, provider.subscriptionProfile);
@@ -152,6 +206,8 @@ export function applySuccess(state: RouterState, provider: ProviderConfig, now: 
   profile.cooldownSource = null;
   profile.auth = "ok";
   profile.updatedAt = nowIso;
+  // Success on one model says nothing about the limits of the others.
+  if (model) delete profile.models[model];
 }
 
 /**
@@ -161,13 +217,20 @@ export function applySuccess(state: RouterState, provider: ProviderConfig, now: 
 export function expireCooldowns(config: RouterConfig, state: RouterState, now: Date): string[] {
   const t = now.getTime();
   const recovered = new Set<string>();
+  const providersOf = (profile: string) => config.providers.filter((p) => p.subscriptionProfile === profile).map((p) => p.id);
   for (const profile of Object.values(state.profiles)) {
     if (profile.cooldownUntil && Date.parse(profile.cooldownUntil) <= t) {
       profile.cooldownUntil = null;
       profile.cooldownSource = null;
       profile.quota = "unknown";
       profile.updatedAt = now.toISOString();
-      for (const p of config.providers) if (p.subscriptionProfile === profile.profile) recovered.add(p.id);
+      for (const id of providersOf(profile.profile)) recovered.add(id);
+    }
+    for (const [model, limit] of Object.entries(profile.models ?? {})) {
+      if (Date.parse(limit.cooldownUntil) <= t) {
+        delete profile.models[model];
+        for (const id of providersOf(profile.profile)) recovered.add(id);
+      }
     }
   }
   for (const p of Object.values(state.providers)) {
@@ -187,11 +250,33 @@ export type Unavailability =
   | { reason: "auth_expired" }
   | { reason: "quota_cooldown"; until: string; resetKnown: boolean }
   | { reason: "circuit_open"; until: string }
-  | { reason: "model_unavailable"; until: string };
+  | { reason: "model_unavailable"; until: string }
+  | { reason: "model_cooldown"; model: string; until: string; resetKnown: boolean }
+  | { reason: "all_models_limited"; until: string };
 
-/** Effective availability at `now`, without mutating state. */
-export function unavailability(state: RouterState, provider: ProviderConfig, now: Date): Unavailability | null {
+/** Limit on one model of a provider at `now`, if any. */
+export function modelLimit(state: RouterState, provider: ProviderConfig, model: string, now: Date): ModelLimit | null {
+  const limit = state.profiles[provider.subscriptionProfile]?.models?.[model];
+  return limit && Date.parse(limit.cooldownUntil) > now.getTime() ? limit : null;
+}
+
+/** First configured model of the provider that is not limited, skipping `exclude`. */
+export function pickModel(state: RouterState, provider: ProviderConfig, now: Date, exclude: (string | null)[] = []): string | null {
+  return provider.models.find((m) => !exclude.includes(m) && !modelLimit(state, provider, m, now)) ?? null;
+}
+
+/**
+ * Effective availability at `now`, without mutating state. With `model`, the
+ * limits of that model are included; without it, the provider counts as
+ * limited only when every configured model is limited.
+ */
+export function unavailability(state: RouterState, provider: ProviderConfig, now: Date, model?: string | null): Unavailability | null {
   if (!provider.enabled) return { reason: "disabled" };
+  return providerBlock(state, provider, now, model);
+}
+
+/** Like unavailability, but ignores the "disabled" flag (selection only). */
+export function providerBlock(state: RouterState, provider: ProviderConfig, now: Date, model?: string | null): Unavailability | null {
   const t = now.getTime();
   const profile = state.profiles[provider.subscriptionProfile];
   const p = state.providers[provider.id];
@@ -203,7 +288,32 @@ export function unavailability(state: RouterState, provider: ProviderConfig, now
   if (p?.modelUnavailableUntil && Date.parse(p.modelUnavailableUntil) > t) {
     return { reason: "model_unavailable", until: p.modelUnavailableUntil };
   }
+  if (model) {
+    const limit = modelLimit(state, provider, model, now);
+    if (limit) return { reason: "model_cooldown", model, until: limit.cooldownUntil, resetKnown: limit.cooldownSource === "provider" };
+  } else if (provider.models.length) {
+    const limits = provider.models.map((m) => modelLimit(state, provider, m, now));
+    if (limits.every((l) => l !== null)) {
+      const until = limits.map((l) => l!.cooldownUntil).sort()[0];
+      return { reason: "all_models_limited", until };
+    }
+  }
   return null;
+}
+
+export function describeBlock(blocked: Unavailability): string {
+  switch (blocked.reason) {
+    case "quota_cooldown":
+      return `quota cooldown until ${blocked.until}${blocked.resetKnown ? "" : " (provider reset unknown)"}`;
+    case "model_cooldown":
+      return `${blocked.model} limited until ${blocked.until}${blocked.resetKnown ? "" : " (provider reset unknown)"}`;
+    case "circuit_open":
+    case "model_unavailable":
+    case "all_models_limited":
+      return `${blocked.reason.replaceAll("_", " ")} until ${blocked.until}`;
+    default:
+      return blocked.reason.replaceAll("_", " ");
+  }
 }
 
 /** Manual reset after an operator signed in again or fixed a provider. */
@@ -219,5 +329,6 @@ export function resetProvider(state: RouterState, provider: ProviderConfig, now:
   profile.cooldownSource = null;
   profile.quota = "unknown";
   profile.resetAt = null;
+  profile.models = {};
   profile.updatedAt = now.toISOString();
 }

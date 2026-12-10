@@ -11,6 +11,8 @@ export interface SwitchPlan {
   agentId: string;
   fromProviderId: string | null;
   toProviderId: string;
+  fromModel: string | null;
+  toModel: string;
   patch: {
     adapterType: string;
     adapterConfig: Record<string, unknown>;
@@ -26,18 +28,20 @@ export function buildSwitchPlan(input: {
   agentId: string;
   currentAdapterType: string;
   from: ProviderConfig | null;
+  fromModel?: string | null;
   to: ProviderConfig;
+  /** Model to switch to; defaults to the provider's first model. */
+  model?: string | null;
 }): SwitchPlan {
   const { to, from } = input;
-  if (!to.enabled) throw new PlanError(`provider ${to.id} is disabled`);
-  if (to.paid) throw new PlanError("paid providers cannot be selected by an assisted switch in this version");
+  if (!to.enabled && from?.id !== to.id) throw new PlanError(`provider ${to.id} is disabled`);
+  if (to.paid) throw new PlanError("paid providers cannot be selected by a switch in this version");
   const overlay: Record<string, unknown> = { ...to.adapterConfig };
-  if (overlay.model === undefined) {
-    const model = to.models[0];
-    // A model from another provider would be invalid for the new adapter.
-    if (!model) throw new PlanError(`provider ${to.id} has no model configured`);
-    overlay.model = model;
-  }
+  // A model from another provider would be invalid for the new adapter.
+  const model = input.model ?? (typeof overlay.model === "string" ? overlay.model : to.models[0]);
+  if (!model) throw new PlanError(`provider ${to.id} has no model configured`);
+  overlay.model = model;
+  if (from?.id === to.id && (input.fromModel ?? null) === model) throw new PlanError("The agent already uses this model.");
   const issues = overlayIssues(overlay, `providers.${to.id}.adapterConfig`);
   if (issues.length) throw new PlanError(issues.join("; "));
 
@@ -51,6 +55,8 @@ export function buildSwitchPlan(input: {
     agentId: input.agentId,
     fromProviderId: from?.id ?? null,
     toProviderId: to.id,
+    fromModel: input.fromModel ?? null,
+    toModel: model,
     patch: { adapterType: to.adapterType, adapterConfig: overlay },
     capabilityLoss,
     warnings,

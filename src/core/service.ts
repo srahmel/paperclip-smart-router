@@ -1,6 +1,6 @@
 import { commit as commitBudget, parseBudget, pruneBudget, release as releaseBudget, reserve, spend, type BudgetState } from "./budget.ts";
 import { classifyRunFailure, type RunFailureInput } from "./classify.ts";
-import { ConfigError, parseConfig, providerForAgent } from "./config.ts";
+import { ConfigError, modelOf, parseConfig, providerForAgent } from "./config.ts";
 import {
   begin as ledgerBegin,
   complete as ledgerComplete,
@@ -12,11 +12,11 @@ import {
   type LedgerState,
 } from "./ledger.ts";
 import { redactText, redactValue } from "./redact.ts";
-import { decide, effectivePolicy, type RoutingDecision, type TaskContext } from "./select.ts";
-import { applyFailure, applySuccess, expireCooldowns, parseState, profileState, providerState, resetProvider, unavailability } from "./state.ts";
+import { decideTarget, effectivePolicy, sameTarget, type RoutingDecision, type TaskContext } from "./select.ts";
+import { applyFailure, applySuccess, describeBlock, expireCooldowns, parseState, profileState, providerBlock, providerState, resetProvider, unavailability, type Unavailability } from "./state.ts";
 import { Mutex, type DocumentStore } from "./store.ts";
 import { buildSwitchPlan, PlanError, type SwitchPlan } from "./switch-plan.ts";
-import type { AgentRoutingState, FailureClassification, ProviderConfig, RouterConfig, RouterState, RoutingEvent, SwitchRecord } from "./types.ts";
+import type { AgentRoutingState, FailureClassification, ProviderConfig, RouterConfig, RouterState, RoutingEvent, SwitchRecord, Target } from "./types.ts";
 
 export interface AgentSnapshot {
   id: string;
@@ -162,6 +162,7 @@ export class RouterService {
       lastProviderId: null,
       lastFailedRunId: null,
       lastFailedIssueId: null,
+      home: null,
     });
   }
 
@@ -194,7 +195,7 @@ export class RouterService {
         const before = providerState(state, provider.id).health;
         const profileBefore = profileState(state, provider.subscriptionProfile);
         const wasLimited = profileBefore.cooldownUntil !== null || profileBefore.auth === "expired";
-        applySuccess(state, provider, this.now());
+        applySuccess(state, provider, this.now(), agent ? modelOf(agent) : null);
         a.lastProviderId = provider.id;
         if (before !== "healthy" || wasLimited) {
           await this.emit({
@@ -230,7 +231,7 @@ export class RouterService {
           message: redactText(input.error ?? "", 300),
           runId: input.runId,
           agentId: input.agentId,
-        }, now);
+        }, now, agent ? modelOf(agent) : null);
         a.lastProviderId = provider.id;
       }
       if (classification.failoverEligible) {
@@ -243,7 +244,7 @@ export class RouterService {
 
       let decision: RoutingDecision | null = null;
       if (provider && classification.failoverEligible) {
-        decision = decide({ config, state, budget, agentId: input.agentId, now, task, exclude: [provider.id] });
+        decision = decideTarget({ config, state, budget, agentId: input.agentId, now, task, current: { provider, model: agent ? modelOf(agent) : null } });
       }
       await this.deps.store.set(KEYS.state, state);
       await this.deps.store.set(KEYS.ledger, ledger);
@@ -275,7 +276,7 @@ export class RouterService {
           providerId: decision.selected,
           runId: input.runId,
           summary: decision.selected
-            ? `Recommend ${decision.selected} for ${agent?.name ?? input.agentId}`
+            ? `Next target for ${agent?.name ?? input.agentId}: ${decision.selected}${decision.selectedModel ? ` / ${decision.selectedModel}` : ""}`
             : `No eligible fallback for ${agent?.name ?? input.agentId}`,
           detail: { ...decision, mode: config.mode },
         });
@@ -351,6 +352,9 @@ export class RouterService {
         cooldownSource: profile?.cooldownSource ?? null,
         lastSuccessAt: ps?.lastSuccessAt ?? null,
         lastFailure: ps?.lastFailure ?? null,
+        modelLimits: p.models
+          .map((m) => profile?.models?.[m])
+          .filter((l) => l && Date.parse(l.cooldownUntil) > now.getTime()),
       };
     });
     const agentRows = agents
@@ -359,6 +363,7 @@ export class RouterService {
     const s = spend(budget, now);
     return {
       mode: config.mode,
+      autoSwitch: this.autoStatus,
       generatedAt: now.toISOString(),
       providers,
       agents: agentRows,
@@ -366,97 +371,188 @@ export class RouterService {
     };
   }
 
-  private agentRow(config: RouterConfig, state: RouterState, budget: BudgetState, agent: AgentSnapshot, now: Date) {
-    const current = providerForAgent(config, agent);
-    const a = state.agents[agent.id];
-    const activeRuns = a?.activeRunIds.length ?? 0;
-    const hold = this.switchHold(config, a, now);
-    let recommendation: { kind: "failover" | "restore"; providerId: string; reason: string } | null = null;
-    let decision: RoutingDecision | null = null;
-    // "Disabled" only removes a provider from fallback selection. An agent that
-    // deliberately runs on it (e.g. a local model) is not failed over for that reason.
-    const blockedNow = current ? unavailability(state, current, now) : null;
-    const currentBlocked = blockedNow?.reason === "disabled" ? null : blockedNow;
-    if (current && currentBlocked) {
-      decision = decide({ config, state, budget, agentId: agent.id, now, exclude: [current.id] });
-      if (decision.selected) recommendation = { kind: "failover", providerId: decision.selected, reason: `${current.displayName}: ${currentBlocked.reason.replace("_", " ")}` };
-    } else if (current) {
-      const preferred = this.preferredProvider(config, a, agent.id);
-      const target = preferred ? config.providers.find((p) => p.id === preferred) : undefined;
-      if (target && target.id !== current.id && !unavailability(state, target, now) && activeRuns === 0) {
-        recommendation = { kind: "restore", providerId: target.id, reason: `${target.displayName} is available again` };
-      }
+  /** Set by the worker: whether automatic switching can reach Paperclip's API. */
+  autoStatus: { ready: boolean; detail: string } = { ready: false, detail: "not checked" };
+
+  private current(config: RouterConfig, agent: AgentSnapshot): { provider: ProviderConfig; model: string | null } | null {
+    const provider = providerForAgent(config, agent);
+    return provider ? { provider, model: modelOf(agent) } : null;
+  }
+
+  /**
+   * Why the agent's current model or CLI cannot take work. "Disabled" only
+   * removes a provider from fallback selection, so it does not count here.
+   */
+  private currentBlock(state: RouterState, current: { provider: ProviderConfig; model: string | null } | null, now: Date): Unavailability | null {
+    return current ? providerBlock(state, current.provider, now, current.model) : null;
+  }
+
+  /** Where the agent should return to: an explicit preference, else where its first failover started. */
+  private homeTarget(config: RouterConfig, a: AgentRoutingState | undefined, agentId: string): Target | null {
+    const policy = config.agentPolicies[agentId];
+    if (policy?.preferredProvider) {
+      const provider = config.providers.find((p) => p.id === policy.preferredProvider);
+      return { providerId: policy.preferredProvider, model: policy.preferredModel ?? provider?.models[0] ?? null };
     }
-    const lastSwitch = a?.switches.at(-1) ?? null;
+    return a?.home ? { providerId: a.home.providerId, model: a.home.model } : null;
+  }
+
+  private nextAction(config: RouterConfig, state: RouterState, budget: BudgetState, agent: AgentSnapshot, now: Date) {
+    const current = this.current(config, agent);
+    const a = state.agents[agent.id];
+    const blocked = this.currentBlock(state, current, now);
+    if (current && blocked) {
+      const decision = decideTarget({ config, state, budget, agentId: agent.id, now, current });
+      const recommendation = decision.selected
+        ? { kind: "failover" as const, providerId: decision.selected, model: decision.selectedModel, reason: `${current.provider.displayName}${current.model ? ` / ${current.model}` : ""}: ${describeBlock(blocked)}` }
+        : null;
+      return { current, blocked, decision, recommendation };
+    }
+    const home = this.homeTarget(config, a, agent.id);
+    const target = home ? config.providers.find((p) => p.id === home.providerId) : undefined;
+    const here = current ? { providerId: current.provider.id, model: current.model } : null;
+    if (home && target && !sameTarget(home, here) && !unavailability(state, target, now, home.model) && !(a?.activeRunIds.length)) {
+      return {
+        current,
+        blocked: null,
+        decision: null,
+        recommendation: { kind: "restore" as const, providerId: target.id, model: home.model, reason: `${target.displayName}${home.model ? ` / ${home.model}` : ""} is available again` },
+      };
+    }
+    return { current, blocked: null, decision: null, recommendation: null };
+  }
+
+  private agentRow(config: RouterConfig, state: RouterState, budget: BudgetState, agent: AgentSnapshot, now: Date) {
+    const a = state.agents[agent.id];
+    const { current, blocked, decision, recommendation } = this.nextAction(config, state, budget, agent, now);
     return {
       agentId: agent.id,
       name: agent.name ?? agent.id,
       adapterType: agent.adapterType,
-      model: typeof (agent.adapterConfig as Record<string, unknown> | undefined)?.model === "string"
-        ? ((agent.adapterConfig as Record<string, unknown>).model as string)
-        : null,
-      currentProviderId: current?.id ?? null,
-      currentBlocked: currentBlocked?.reason ?? null,
-      activeRuns,
+      model: current?.model ?? null,
+      currentProviderId: current?.provider.id ?? null,
+      currentBlocked: blocked ? describeBlock(blocked) : null,
+      activeRuns: a?.activeRunIds.length ?? 0,
       recommendation,
-      hold,
+      hold: recommendation ? this.switchHold(config, a, now, recommendation.kind) : null,
       decision,
-      lastSwitch,
+      home: a?.home ?? null,
+      lastSwitch: a?.switches.at(-1) ?? null,
       lastFailedRunId: a?.lastFailedRunId ?? null,
       lastFailedIssueId: a?.lastFailedIssueId ?? null,
     };
   }
 
-  private preferredProvider(config: RouterConfig, a: AgentRoutingState | undefined, agentId: string): string | null {
-    const policy = config.agentPolicies[agentId];
-    if (policy?.preferredProvider) return policy.preferredProvider;
-    // Without an explicit preference, return to where the last failover started.
-    const lastFailover = [...(a?.switches ?? [])].reverse().find((s) => s.kind === "failover");
-    const lastRestore = [...(a?.switches ?? [])].reverse().find((s) => s.kind === "restore");
-    if (lastFailover && (!lastRestore || Date.parse(lastRestore.at) < Date.parse(lastFailover.at))) return lastFailover.fromProviderId;
+  /**
+   * Anti-flapping. A failover is only limited by the hourly cap, because an
+   * agent on a limited model cannot work at all; a restore additionally
+   * waits for the minimum interval since the last switch.
+   */
+  private switchHold(config: RouterConfig, a: AgentRoutingState | undefined, now: Date, kind: "failover" | "restore"): string | null {
+    if (!a?.switches.length) return null;
+    const t = now.getTime();
+    const lastHour = a.switches.filter((s) => t - Date.parse(s.at) < 3_600_000).length;
+    if (lastHour >= config.failover.maxSwitchesPerAgentPerHour) return `${lastHour} switches in the last hour`;
+    if (kind === "restore") {
+      const sinceLast = (t - Date.parse(a.switches.at(-1)!.at)) / 1000;
+      if (sinceLast < config.failover.minSwitchIntervalSec) {
+        return `last switch ${Math.round(sinceLast)} s ago; minimum interval before a restore is ${config.failover.minSwitchIntervalSec} s`;
+      }
+    }
     return null;
   }
 
-  private switchHold(config: RouterConfig, a: AgentRoutingState | undefined, now: Date): string | null {
-    if (!a?.switches.length) return null;
-    const t = now.getTime();
-    const last = a.switches.at(-1)!;
-    const sinceLast = (t - Date.parse(last.at)) / 1000;
-    if (sinceLast < config.failover.minSwitchIntervalSec) {
-      return `last switch ${Math.round(sinceLast)} s ago; minimum interval is ${config.failover.minSwitchIntervalSec} s`;
+  /**
+   * Switches the worker should apply now in auto mode: one per agent, never
+   * for an agent with an active run or on hold. Plans are built from the
+   * same rules as an operator-confirmed switch.
+   */
+  async autoActions(companyId: string, agents: AgentSnapshot[]) {
+    const { config, state, budget } = await this.load();
+    if (config.mode !== "auto") return [];
+    const now = this.now();
+    const out: Array<SwitchPlan & { kind: "failover" | "restore"; agent: AgentSnapshot; restoreRevisionId: string | null; expectedRevisionId: string | null; failedRunId: string | null; reason: string }> = [];
+    for (const agent of agents) {
+      if (agent.companyId !== companyId || agent.status === "terminated" || agent.status === "paused") continue;
+      const a = state.agents[agent.id];
+      if (a?.activeRunIds.length) continue;
+      const { recommendation } = this.nextAction(config, state, budget, agent, now);
+      if (!recommendation || this.switchHold(config, a, now, recommendation.kind)) continue;
+      try {
+        const plan = this.buildPlan(config, state, agent, recommendation.providerId, recommendation.model);
+        const last = a?.switches.at(-1) ?? null;
+        out.push({
+          ...plan,
+          kind: recommendation.kind,
+          agent,
+          reason: recommendation.reason,
+          restoreRevisionId: recommendation.kind === "restore" ? (a?.home?.revisionId ?? null) : null,
+          // Exact rollback only when nobody changed the agent since the router's own switch.
+          expectedRevisionId: recommendation.kind === "restore" ? (last?.appliedRevisionId ?? null) : null,
+          failedRunId: recommendation.kind === "failover" && a?.lastFailedRunId && a.lastProviderId === plan.fromProviderId ? a.lastFailedRunId : null,
+        });
+      } catch (err) {
+        this.deps.log?.("warn", "automatic switch skipped", { agentId: agent.id, error: err instanceof Error ? err.message : String(err) });
+      }
     }
-    const lastHour = a.switches.filter((s) => t - Date.parse(s.at) < 3_600_000).length;
-    if (lastHour >= config.failover.maxSwitchesPerAgentPerHour) return `${lastHour} switches in the last hour`;
-    return null;
+    return out;
+  }
+
+  async recordAutoSkip(companyId: string, agent: AgentSnapshot, reason: string): Promise<void> {
+    await this.mutex.run(() =>
+      this.emit({
+        type: "auto_switch_skipped",
+        companyId,
+        agentId: agent.id,
+        providerId: null,
+        runId: null,
+        summary: `${agent.name ?? agent.id}: automatic switch skipped. ${reason}`,
+        detail: { reason },
+      }),
+    );
+  }
+
+  private buildPlan(config: RouterConfig, state: RouterState, agent: AgentSnapshot, targetProviderId: string, targetModel: string | null): SwitchPlan {
+    const now = this.now();
+    const current = this.current(config, agent);
+    const target = config.providers.find((p) => p.id === targetProviderId);
+    if (!target) throw new PlanError(`unknown provider ${targetProviderId}`);
+    const sameProvider = current?.provider.id === target.id;
+    const blocked = sameProvider ? providerBlock(state, target, now, targetModel) : unavailability(state, target, now, targetModel);
+    if (blocked) throw new PlanError(`${target.displayName} is not eligible: ${describeBlock(blocked)}`);
+    const { requires } = effectivePolicy(config, agent.id);
+    const missing = requires.filter((c) => !target.capabilities.includes(c));
+    if (missing.length) throw new PlanError(`${target.displayName} lacks required capabilities: ${missing.join(", ")}`);
+    return buildSwitchPlan({ agentId: agent.id, currentAdapterType: agent.adapterType, from: current?.provider ?? null, fromModel: current?.model ?? null, to: target, model: targetModel });
   }
 
   // ------------------------------------------------------------------ switch
 
-  async planSwitch(input: { agent: AgentSnapshot; targetProviderId?: string; kind: "failover" | "restore" }): Promise<SwitchPlan & { kind: "failover" | "restore"; decision: RoutingDecision | null }> {
+  async planSwitch(input: { agent: AgentSnapshot; targetProviderId?: string; targetModel?: string | null; kind: "failover" | "restore" }): Promise<SwitchPlan & { kind: "failover" | "restore"; decision: RoutingDecision | null }> {
     const { config, state, budget } = await this.load();
     const now = this.now();
-    if (config.mode !== "assist") throw new PlanError("The router is in observe mode; switching is disabled.");
+    if (config.mode === "observe") throw new PlanError("The router is in observe mode; switching is disabled.");
     const a = state.agents[input.agent.id];
     if (a?.activeRunIds.length) throw new PlanError("The agent has an active run. A running task is never interrupted to switch providers.");
-    const hold = this.switchHold(config, a, now);
+    const hold = this.switchHold(config, a, now, input.kind);
     if (hold) throw new PlanError(`Switching is on hold to prevent flapping: ${hold}.`);
-    const current = providerForAgent(config, input.agent);
     let decision: RoutingDecision | null = null;
     let targetId = input.targetProviderId;
+    let targetModel = input.targetModel ?? null;
     if (!targetId) {
-      decision = decide({ config, state, budget, agentId: input.agent.id, now, exclude: current ? [current.id] : [] });
-      if (!decision.selected) throw new PlanError(decision.reason);
-      targetId = decision.selected;
+      if (input.kind === "restore") {
+        const home = this.homeTarget(config, a, input.agent.id);
+        if (!home) throw new PlanError("There is no earlier model to restore.");
+        targetId = home.providerId;
+        targetModel = home.model;
+      } else {
+        decision = decideTarget({ config, state, budget, agentId: input.agent.id, now, current: this.current(config, input.agent) });
+        if (!decision.selected) throw new PlanError(decision.reason);
+        targetId = decision.selected;
+        targetModel = decision.selectedModel;
+      }
     }
-    const target = config.providers.find((p) => p.id === targetId);
-    if (!target) throw new PlanError(`unknown provider ${targetId}`);
-    if (current && target.id === current.id) throw new PlanError("The agent already uses this provider.");
-    const blocked = unavailability(state, target, now);
-    if (blocked) throw new PlanError(`${target.displayName} is not eligible: ${blocked.reason.replace("_", " ")}`);
-    const { requires } = effectivePolicy(config, input.agent.id);
-    const missing = requires.filter((c) => !target.capabilities.includes(c));
-    if (missing.length) throw new PlanError(`${target.displayName} lacks required capabilities: ${missing.join(", ")}`);
-    const plan = buildSwitchPlan({ agentId: input.agent.id, currentAdapterType: input.agent.adapterType, from: current, to: target });
+    const plan = this.buildPlan(config, state, input.agent, targetId, targetModel);
     return { ...plan, kind: input.kind, decision };
   }
 
@@ -465,9 +561,13 @@ export class RouterService {
     agent: AgentSnapshot;
     fromProviderId: string | null;
     toProviderId: string;
+    fromModel?: string | null;
+    toModel?: string | null;
     kind: "failover" | "restore";
     restoreRevisionId: string | null;
+    appliedRevisionId?: string | null;
     actorUserId: string | null;
+    automatic?: boolean;
     reason: string;
   }): Promise<SwitchRecord> {
     return this.mutex.run(async () => {
@@ -477,12 +577,22 @@ export class RouterService {
         at: this.now().toISOString(),
         fromProviderId: input.fromProviderId,
         toProviderId: input.toProviderId,
+        fromModel: input.fromModel ?? null,
+        toModel: input.toModel ?? null,
         reason: input.reason.slice(0, 300),
         actorUserId: input.actorUserId,
         restoreRevisionId: input.restoreRevisionId,
+        appliedRevisionId: input.appliedRevisionId ?? null,
         kind: input.kind,
+        automatic: input.automatic ?? false,
       };
       a.switches = [...a.switches, record].slice(-50);
+      const to = { providerId: record.toProviderId, model: record.toModel };
+      if (input.kind === "failover" && !a.home && input.fromProviderId) {
+        a.home = { providerId: input.fromProviderId, model: record.fromModel, revisionId: input.restoreRevisionId };
+      } else if (input.kind === "restore" || sameTarget(a.home, to)) {
+        a.home = null;
+      }
       a.lastProviderId = input.toProviderId;
       await this.deps.store.set(KEYS.state, state);
       await this.emit({
@@ -491,18 +601,37 @@ export class RouterService {
         agentId: input.agent.id,
         providerId: input.toProviderId,
         runId: null,
-        summary: `${input.agent.name ?? input.agent.id}: ${input.fromProviderId ?? "unknown"} → ${input.toProviderId}`,
+        summary: `${input.agent.name ?? input.agent.id}: ${input.fromProviderId ?? "unknown"}${record.fromModel ? ` / ${record.fromModel}` : ""} → ${input.toProviderId}${record.toModel ? ` / ${record.toModel}` : ""}${record.automatic ? " (automatic)" : ""}`,
         detail: { ...record },
       });
       return record;
     });
   }
 
-  /** Revision recorded before the last failover, used for an exact restore. */
+  /** Stops automatic restore for an agent whose configuration a person changed. */
+  async abandonHome(companyId: string, agent: AgentSnapshot, reason: string): Promise<void> {
+    await this.mutex.run(async () => {
+      const { state } = await this.load();
+      const a = state.agents[agent.id];
+      if (!a?.home) return;
+      a.home = null;
+      await this.deps.store.set(KEYS.state, state);
+      await this.emit({
+        type: "auto_switch_skipped",
+        companyId,
+        agentId: agent.id,
+        providerId: null,
+        runId: null,
+        summary: `${agent.name ?? agent.id}: ${reason}`,
+        detail: { reason },
+      });
+    });
+  }
+
+  /** Revision recorded before the first failover, used for an exact restore. */
   async restoreRevision(agentId: string): Promise<string | null> {
     const { state } = await this.load();
-    const lastFailover = [...(state.agents[agentId]?.switches ?? [])].reverse().find((s) => s.kind === "failover");
-    return lastFailover?.restoreRevisionId ?? null;
+    return state.agents[agentId]?.home?.revisionId ?? null;
   }
 
   // ------------------------------------------------------------------ ledger

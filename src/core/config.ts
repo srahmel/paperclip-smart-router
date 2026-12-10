@@ -41,7 +41,8 @@ export function defaultProviders(): ProviderConfig[] {
       authType: "cli_subscription",
       adapterType: "codex_local",
       adapterConfig: {},
-      models: ["gpt-6.2-sol"],
+      models: ["gpt-6.2-sol", "gpt-5.6-sol"],
+      modelFailover: true,
       subscriptionProfile: "chatgpt",
       priority: 10,
       enabled: true,
@@ -57,6 +58,7 @@ export function defaultProviders(): ProviderConfig[] {
       adapterType: "claude_local",
       adapterConfig: {},
       models: ["claude-sonnet-5-5", "claude-opus-5-5"],
+      modelFailover: true,
       subscriptionProfile: "claude",
       priority: 20,
       enabled: true,
@@ -72,6 +74,7 @@ export function defaultProviders(): ProviderConfig[] {
       adapterType: "gemini_local",
       adapterConfig: {},
       models: ["auto"],
+      modelFailover: true,
       subscriptionProfile: "google",
       priority: 30,
       enabled: true,
@@ -88,6 +91,7 @@ export function defaultProviders(): ProviderConfig[] {
       configIncludes: "ollama",
       adapterConfig: {},
       models: [],
+      modelFailover: true,
       subscriptionProfile: "local-ollama",
       priority: 40,
       // Requires a host-specific, reviewed Codex provider configuration that a
@@ -105,6 +109,7 @@ export function defaultProviders(): ProviderConfig[] {
       adapterType: "http",
       adapterConfig: {},
       models: [],
+      modelFailover: false,
       subscriptionProfile: "paid-api",
       priority: 90,
       enabled: false,
@@ -134,7 +139,7 @@ export function defaultConfig(): RouterConfig {
       circuitBreakerFailures: 3,
       circuitBreakerWindowSec: 900,
       minSwitchIntervalSec: 900,
-      maxSwitchesPerAgentPerHour: 2,
+      maxSwitchesPerAgentPerHour: 4,
     },
     paidApi: {
       enabled: false,
@@ -214,6 +219,7 @@ function validateProvider(raw: unknown, index: number, issues: string[]): Provid
   issues.push(...overlayIssues(overlay, `${path}.adapterConfig`));
   const models = Array.isArray(raw.models) ? raw.models : [];
   for (const m of models) if (typeof m !== "string" || !MODEL_RE.test(m)) issues.push(`${path}.models contains an invalid model`);
+  if (raw.modelFailover !== undefined && typeof raw.modelFailover !== "boolean") issues.push(`${path}.modelFailover must be a boolean`);
   if (raw.configIncludes !== undefined && (typeof raw.configIncludes !== "string" || raw.configIncludes.length > 80 || !raw.configIncludes)) {
     issues.push(`${path}.configIncludes is invalid`);
   }
@@ -232,7 +238,8 @@ function validateProvider(raw: unknown, index: number, issues: string[]): Provid
     adapterType: String(raw.adapterType),
     ...(typeof raw.configIncludes === "string" ? { configIncludes: raw.configIncludes } : {}),
     adapterConfig: { ...overlay },
-    models: models.filter((m): m is string => typeof m === "string"),
+    models: [...new Set(models.filter((m): m is string => typeof m === "string"))],
+    modelFailover: raw.modelFailover !== false,
     subscriptionProfile: String(profile),
     priority: finiteNonNegative(raw.priority) ? raw.priority : 50,
     enabled: raw.enabled !== false,
@@ -271,7 +278,7 @@ export function parseConfig(input: unknown): RouterConfig {
   for (const id of chain) if (typeof id !== "string" || !ids.has(id)) issues.push(`defaultChain references unknown provider ${String(id)}`);
 
   const mode = input.mode ?? defaults.mode;
-  if (mode !== "observe" && mode !== "assist") issues.push("mode must be observe or assist");
+  if (mode !== "observe" && mode !== "assist" && mode !== "auto") issues.push("mode must be observe, assist or auto");
 
   const agentPolicies: Record<string, AgentPolicy> = {};
   if (input.agentPolicies !== undefined) {
@@ -301,6 +308,11 @@ export function parseConfig(input: unknown): RouterConfig {
           if (raw[key] === undefined) continue;
           if (typeof raw[key] !== "string" || !ids.has(raw[key] as string)) issues.push(`${path}.${key} references unknown provider`);
           else policy[key] = raw[key] as string;
+        }
+        if (raw.preferredModel !== undefined) {
+          if (typeof raw.preferredModel !== "string" || !MODEL_RE.test(raw.preferredModel)) issues.push(`${path}.preferredModel is invalid`);
+          else if (!policy.preferredProvider) issues.push(`${path}.preferredModel requires preferredProvider`);
+          else policy.preferredModel = raw.preferredModel;
         }
         if (policy.strategy === "manual" && !policy.manualProvider) issues.push(`${path}.manualProvider is required for the manual strategy`);
         agentPolicies[agentId] = policy;
@@ -384,3 +396,13 @@ export function providerForAgent(
   if (specific) return specific;
   return candidates.filter((p) => !p.configIncludes).sort((a, b) => a.priority - b.priority || a.id.localeCompare(b.id))[0] ?? null;
 }
+
+/** The model an agent is configured to use, when its adapter configuration names one. */
+export function modelOf(agent: { adapterConfig?: unknown }): string | null {
+  const cfg = agent.adapterConfig;
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return null;
+  const model = (cfg as Record<string, unknown>).model;
+  return typeof model === "string" && MODEL_RE.test(model) ? model : null;
+}
+
+export { MODEL_RE };

@@ -40,19 +40,25 @@ const failed = (runId: string, errorCode: string, error: string) => ({
 });
 
 describe("plugin worker", () => {
-  it("declares only the capabilities it uses and never asks for agent or secret write access", () => {
-    for (const forbidden of ["agents.managed", "agents.lifecycle.manage", "secrets.read-ref", "http.outbound", "ai.connections.route"]) {
+  it("declares only the capabilities it uses and never asks for agent management or outbound HTTP", () => {
+    for (const forbidden of ["agents.managed", "agents.lifecycle.manage", "http.outbound", "ai.connections.route", "agents.invoke"]) {
       assert.equal(manifest.capabilities.includes(forbidden as never), false, forbidden);
     }
+    // The API key for automatic switching is only ever read from Paperclip's secret store.
+    assert.ok(manifest.capabilities.includes("secrets.read-ref"));
+    const key = (manifest.instanceConfigSchema as { properties: Record<string, { format?: string }> }).properties.paperclipApiKey;
+    assert.equal(key.format, "secret-ref");
     assert.deepEqual(manifest.database?.coreReadTables, ["heartbeat_runs"]);
   });
 
   it("turns a quota failure event into a recommendation, activity entry and audit row", async () => {
     const h = await setup();
     await h.emit("agent.run.failed", failed("run-1", "provider_quota", "You've hit your usage limit"), { companyId: COMPANY });
-    const overview = await h.getData<{ agents: Array<{ agentId: string; recommendation: { providerId: string } | null }> }>("overview", { companyId: COMPANY });
-    assert.equal(overview.agents.find((a) => a.agentId === agentId(1))?.recommendation?.providerId, "claude");
-    assert.ok(h.activity.some((a) => /Recommended fallback: claude/.test(a.message)));
+    const overview = await h.getData<{ agents: Array<{ agentId: string; recommendation: { providerId: string; model: string | null } | null }> }>("overview", { companyId: COMPANY });
+    const rec = overview.agents.find((a) => a.agentId === agentId(1))?.recommendation;
+    // Next model of the same CLI first.
+    assert.deepEqual([rec?.providerId, rec?.model], ["codex", "gpt-5.6-sol"]);
+    assert.ok(h.activity.some((a) => /Next target: codex \/ gpt-5\.6-sol\. Confirm the switch/.test(a.message)));
     assert.ok(h.dbExecutes.some((q) => /INSERT INTO .*routing_events/.test(q.sql)));
     assert.ok(h.dbQueries.some((q) => /FROM public\.heartbeat_runs/.test(q.sql)), "reads reset facts from the run record");
   });
@@ -60,9 +66,11 @@ describe("plugin worker", () => {
   it("plans a permission-neutral switch and records it for a board user only", async () => {
     const h = await setup();
     await h.emit("agent.run.failed", failed("run-1", "provider_quota", "usage limit"), { companyId: COMPANY });
-    const plan = await h.performAction<{ patch: Record<string, unknown>; toProviderId: string }>("plan-switch", { agentId: agentId(1), kind: "failover" }, USER);
-    assert.equal(plan.toProviderId, "claude");
-    assert.deepEqual(Object.keys(plan.patch).sort(), ["adapterConfig", "adapterType"]);
+    const plan = await h.performAction<{ patch: { adapterType: string; adapterConfig: Record<string, unknown> }; toProviderId: string }>("plan-switch", { agentId: agentId(1), kind: "failover" }, USER);
+    assert.equal(plan.toProviderId, "codex");
+    assert.deepEqual(plan.patch, { adapterType: "codex_local", adapterConfig: { model: "gpt-5.6-sol" } });
+    const explicit = await h.performAction<{ toProviderId: string; toModel: string }>("plan-switch", { agentId: agentId(1), kind: "failover", targetProviderId: "claude" }, USER);
+    assert.deepEqual([explicit.toProviderId, explicit.toModel], ["claude", "claude-sonnet-5-5"]);
     await assert.rejects(h.performAction("plan-switch", { agentId: agentId(1), kind: "failover" }, { actor: { type: "agent", agentId: agentId(1) }, companyId: COMPANY }), /Board user access required/);
     await h.performAction("record-switch", { agentId: agentId(1), fromProviderId: "codex", toProviderId: "claude", kind: "failover", restoreRevisionId: null, reason: "quota" }, USER);
     const events = await h.getData<Array<{ type: string }>>("events", { companyId: COMPANY });
@@ -96,5 +104,63 @@ describe("plugin worker", () => {
     await h.emit("agent.run.failed", failed("run-9", "provider_quota", "usage limit"), { companyId: COMPANY });
     await h.emit("agent.run.started", { runId: "run-10", agentId: agentId(1) }, { companyId: COMPANY });
     assert.ok(h.logs.every((l) => !JSON.stringify(l).includes("abc123secret")), "errors are redacted in logs");
+  });
+
+  describe("automatic mode", () => {
+    const RUN = "33333333-3333-4333-8333-333333333333";
+    const REV_BEFORE = "44444444-4444-4444-8444-444444444444";
+    const KEY = "pcp_board_test_only_value";
+
+    async function autoSetup(withKey = true) {
+      const h = await setup();
+      const config = await h.getData<Record<string, unknown>>("config", {});
+      await h.performAction("save-config", { config: { ...config, mode: "auto" } }, USER);
+      if (withKey) h.setConfig({ paperclipApiBase: "http://127.0.0.1:3100", paperclipApiKey: { type: "secret_ref", secretId: "55555555-5555-4555-8555-555555555555" } });
+      Object.assign(h.ctx.secrets, { resolve: async () => KEY });
+      const calls: Array<{ method: string; url: string; auth: string | undefined; body: unknown }> = [];
+      const original = globalThis.fetch;
+      globalThis.fetch = (async (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => {
+        calls.push({ method: init.method, url, auth: init.headers.Authorization, body: init.body ? JSON.parse(init.body) : null });
+        const json = (data: unknown) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
+        if (url.endsWith("/configuration")) return json({ configurationRevision: "cfg-1" });
+        if (url.endsWith("/config-revisions")) return json([{ id: REV_BEFORE, createdAt: "2026-12-10T09:00:00.000Z" }]);
+        return json({});
+      }) as never;
+      return { h, calls, restore: () => { globalThis.fetch = original; } };
+    }
+
+    it("switches to the next model and retries the interrupted run without operator action", async () => {
+      const { h, calls, restore } = await autoSetup();
+      try {
+        await h.emit("agent.run.failed", { ...failed(RUN, "provider_quota", "You've hit your usage limit"), runId: RUN }, { companyId: COMPANY });
+        const patch = calls.find((c) => c.method === "PATCH");
+        assert.ok(patch, "the agent configuration was changed");
+        assert.match(patch.url, new RegExp(`^http://127\\.0\\.0\\.1:3100/api/agents/${agentId(1)}$`));
+        assert.deepEqual(patch.body, { adapterType: "codex_local", adapterConfig: { model: "gpt-5.6-sol" }, expectedConfigurationRevision: "cfg-1" });
+        assert.ok(calls.every((c) => c.auth === `Bearer ${KEY}`));
+        const wake = calls.find((c) => c.url.endsWith("/wakeup"));
+        assert.deepEqual(wake?.body, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", failedRunId: RUN, idempotencyKey: `smart-router:${RUN}` });
+        const events = await h.getData<Array<{ type: string; summary: string }>>("events", { companyId: COMPANY });
+        assert.ok(events.some((e) => e.type === "switch_applied" && /\(automatic\)/.test(e.summary)));
+        assert.ok(h.activity.some((a) => /switched automatically from codex \/ gpt-6\.2-sol to codex \/ gpt-5\.6-sol/.test(a.message)));
+        const everything = JSON.stringify([events, h.activity, h.logs, h.dbExecutes]);
+        assert.ok(!everything.includes(KEY), "the API key never appears in events, activity, logs or the audit table");
+      } finally {
+        restore();
+      }
+    });
+
+    it("keeps switching manual and reports why when no API key is configured", async () => {
+      const { h, calls, restore } = await autoSetup(false);
+      try {
+        await h.emit("agent.run.failed", { ...failed(RUN, "provider_quota", "usage limit"), runId: RUN }, { companyId: COMPANY });
+        assert.equal(calls.length, 0);
+        const overview = await h.getData<{ autoSwitch: { ready: boolean; detail: string } }>("overview", { companyId: COMPANY });
+        assert.equal(overview.autoSwitch.ready, false);
+        assert.match(overview.autoSwitch.detail, /No Paperclip API key/);
+      } finally {
+        restore();
+      }
+    });
   });
 });

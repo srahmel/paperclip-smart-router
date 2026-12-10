@@ -255,7 +255,7 @@ describe("acceptance", () => {
     await assert.rejects(service.planSwitch({ agent: codexAgent(1), targetProviderId: "gemini", kind: "failover" }), /lacks required capabilities: connector_tools/);
     const config = await service.config();
     const textOnly: RouterConfig = { ...config, providers: config.providers.map((p) => (p.id === "claude" ? { ...p, capabilities: ["tools", "connector_tools"] } : p)) };
-    const d = decide({ config: textOnly, state: { schemaVersion: 1, profiles: { chatgpt: { profile: "chatgpt", quota: "exhausted", resetAt: null, cooldownUntil: "2026-12-10T12:00:00.000Z", cooldownSource: "configured_default", auth: "ok", updatedAt: null } }, providers: {}, agents: {} }, budget: emptyBudget(), agentId: agentId(1), now: new Date("2026-12-10T10:00:00Z"), task: { requires: ["images"] } });
+    const d = decide({ config: textOnly, state: { schemaVersion: 1, profiles: { chatgpt: { profile: "chatgpt", quota: "exhausted", resetAt: null, cooldownUntil: "2026-12-10T12:00:00.000Z", cooldownSource: "configured_default", auth: "ok", updatedAt: null, models: {} } }, providers: {}, agents: {} }, budget: emptyBudget(), agentId: agentId(1), now: new Date("2026-12-10T10:00:00Z"), task: { requires: ["images"] } });
     assert.match(d.evaluated.find((e) => e.providerId === "claude")!.reasons.join(), /missing capabilities: images/);
     assert.equal(d.selected, null);
   });

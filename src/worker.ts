@@ -1,11 +1,12 @@
 import { definePlugin, runWorker, type PluginContext, type PluginEvent } from "@paperclipai/plugin-sdk";
-import { ConfigError } from "./core/config.ts";
+import { ConfigError, modelOf } from "./core/config.ts";
 import { LedgerError } from "./core/ledger.ts";
 import { redactText } from "./core/redact.ts";
 import { RouterService, type AgentSnapshot } from "./core/service.ts";
 import type { DocumentStore } from "./core/store.ts";
 import { PlanError } from "./core/switch-plan.ts";
 import type { RoutingEvent } from "./core/types.ts";
+import { HostApi, HostApiError } from "./host-api.ts";
 import manifest, { JOB_MAINTENANCE, TOOL_BEGIN, TOOL_CHECK, TOOL_COMPLETE } from "./manifest.ts";
 
 type RunPayload = {
@@ -19,6 +20,7 @@ type RunPayload = {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const MODEL = /^[A-Za-z0-9._:/-]{1,100}$/;
 
 /** Plugin state (PostgreSQL) as the router's document store. */
 function stateStore(ctx: PluginContext): DocumentStore {
@@ -102,6 +104,107 @@ const plugin = definePlugin({
       }
     };
 
+    // ------------------------------------------------------ automatic mode
+
+    type AutoAction = Awaited<ReturnType<RouterService["autoActions"]>>[number];
+
+    /** API client for one company, or the reason automatic switching is unavailable. */
+    const hostApi = async (companyId: string): Promise<{ api: HostApi } | { error: string }> => {
+      try {
+        const cfg = await ctx.config.get(companyId);
+        const ref = cfg.paperclipApiKey;
+        if (!ref || typeof ref !== "object") return { error: "No Paperclip API key is configured in the plugin settings." };
+        // The key is resolved once per operation and kept only in this closure.
+        let key: Promise<string> | null = null;
+        const api = new HostApi(String(cfg.paperclipApiBase ?? "http://127.0.0.1:3100"), () =>
+          (key ??= ctx.secrets.resolve(ref as Parameters<typeof ctx.secrets.resolve>[0], { companyId, configPath: "paperclipApiKey" })));
+        return { api };
+      } catch (err) {
+        return { error: err instanceof HostApiError ? err.message : "The plugin settings could not be read." };
+      }
+    };
+
+    const describeTarget = (providerId: string | null, model: string | null) => `${providerId ?? "unknown"}${model ? ` / ${model}` : ""}`;
+
+    const executeAuto = async (api: HostApi, companyId: string, action: AutoAction) => {
+      const fresh = await getAgent(action.agent.id, companyId);
+      // The agent changed since the plan was made (e.g. edited by a person): re-plan next time.
+      if (!fresh || fresh.adapterType !== action.agent.adapterType || modelOf(fresh) !== modelOf(action.agent)) return;
+
+      const before = await api.latestRevisionId(fresh.id);
+      if (action.kind === "restore" && action.expectedRevisionId && before !== action.expectedRevisionId) {
+        await service.abandonHome(companyId, fresh, "The agent's configuration was changed after the automatic switch, so it is not restored automatically.");
+        return;
+      }
+      if (action.kind === "restore" && action.restoreRevisionId) {
+        await api.rollback(fresh.id, action.restoreRevisionId);
+      } else {
+        await api.patchAdapter(fresh.id, action.patch, await api.configurationRevision(fresh.id));
+      }
+      const applied = await api.latestRevisionId(fresh.id);
+      const record = await service.recordSwitch({
+        companyId,
+        agent: fresh,
+        fromProviderId: action.fromProviderId,
+        toProviderId: action.toProviderId,
+        fromModel: action.fromModel,
+        toModel: action.toModel,
+        kind: action.kind,
+        restoreRevisionId: action.kind === "failover" ? before : action.restoreRevisionId,
+        appliedRevisionId: applied,
+        actorUserId: null,
+        automatic: true,
+        reason: action.reason,
+      });
+      await ctx.activity.log({
+        companyId,
+        entityType: "agent",
+        entityId: fresh.id,
+        message: `Smart Router: ${action.kind === "restore" ? "returned" : "switched"} automatically from ${describeTarget(record.fromProviderId, record.fromModel)} to ${describeTarget(record.toProviderId, record.toModel)}. ${action.reason}`,
+        metadata: { ...record },
+      });
+      if (action.kind === "failover" && action.failedRunId) {
+        try {
+          await api.retryFailedRun(fresh.id, action.failedRunId);
+        } catch (err) {
+          // Paperclip still retries the task on its own schedule.
+          await service.recordAutoSkip(companyId, fresh, `The interrupted run could not be retried right away (${err instanceof Error ? redactText(err.message, 200) : "error"}).`);
+        }
+      }
+    };
+
+    const sweeps = new Map<string, Promise<void>>();
+    /** Applies pending automatic switches for a company; one sweep at a time per company. */
+    const sweep = (companyId: string): Promise<void> => {
+      const previous = sweeps.get(companyId) ?? Promise.resolve();
+      const next = previous.then(async () => {
+        if ((await service.config()).mode !== "auto") return;
+        const agents = (await ctx.agents.list({ companyId, limit: 500 })).map(toSnapshot).filter((a): a is AgentSnapshot => a !== null);
+        const actions = await service.autoActions(companyId, agents);
+        if (!actions.length) return;
+        const access = await hostApi(companyId);
+        if ("error" in access) {
+          service.autoStatus = { ready: false, detail: access.error };
+          ctx.logger.warn("automatic switching unavailable", { reason: access.error, pending: actions.length });
+          return;
+        }
+        for (const action of actions) {
+          try {
+            await executeAuto(access.api, companyId, action);
+            service.autoStatus = { ready: true, detail: "Last automatic switch succeeded." };
+          } catch (err) {
+            const detail = err instanceof Error ? redactText(err.message, 200) : "unknown error";
+            service.autoStatus = { ready: false, detail };
+            ctx.logger.error("automatic switch failed", { agentId: action.agent.id, error: detail });
+          }
+        }
+      }).catch((err) => {
+        ctx.logger.error("automatic switching sweep failed", { error: redactText(String(err), 200) });
+      });
+      sweeps.set(companyId, next);
+      return next;
+    };
+
     /** Event handlers never throw: the router must not disturb Paperclip. */
     const guarded = (name: string, fn: (event: PluginEvent<RunPayload>) => Promise<void>) => async (event: PluginEvent) => {
       try {
@@ -163,14 +266,15 @@ const plugin = definePlugin({
         agent,
         task,
       );
+      const auto = (await service.config()).mode === "auto";
       if (result.classification.failoverEligible && result.provider) {
-        const target = result.decision?.selected;
+        const target = result.decision?.selected ? describeTarget(result.decision.selected, result.decision.selectedModel) : null;
         await ctx.activity.log({
           companyId: event.companyId,
           entityType: "agent",
           entityId: p.agentId,
           message: target
-            ? `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. Recommended fallback: ${target}. Confirm the switch on the Smart Router page.`
+            ? `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. Next target: ${target}. ${auto ? "Switching automatically." : "Confirm the switch on the Smart Router page."}`
             : `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. No eligible fallback; Paperclip waits for the reset.`,
           metadata: { runId: p.runId, kind: result.classification.kind, resetAt: result.classification.resetAt, recommended: target ?? null },
         });
@@ -179,6 +283,7 @@ const plugin = definePlugin({
         if (!entry.issueId) continue;
         await pauseForReconciliation(entry.issueId, entry.companyId, entry.summary, entry.key);
       }
+      if (auto && result.classification.failoverEligible) await sweep(event.companyId);
     }));
 
     const pauseForReconciliation = async (issueId: string, companyId: string, summary: string, key: string) => {
@@ -196,6 +301,9 @@ const plugin = definePlugin({
 
     ctx.jobs.register(JOB_MAINTENANCE, async () => {
       await service.tick();
+      if ((await service.config()).mode !== "auto") return;
+      const companies = await ctx.companies.list().catch(() => []);
+      for (const company of companies) await sweep(company.id);
     });
 
     // ------------------------------------------------------------- UI data
@@ -240,7 +348,8 @@ const plugin = definePlugin({
       if (!agent) throw new Error("Agent not found.");
       const kind = params.kind === "restore" ? "restore" : "failover";
       const target = params.targetProviderId === undefined ? undefined : str(params, "targetProviderId", PROVIDER_ID);
-      const plan = await service.planSwitch({ agent, targetProviderId: target, kind });
+      const targetModel = typeof params.targetModel === "string" && MODEL.test(params.targetModel) ? params.targetModel : null;
+      const plan = await service.planSwitch({ agent, targetProviderId: target, targetModel, kind });
       return { ...plan, restoreRevisionId: kind === "restore" ? await service.restoreRevision(agent.id) : null };
     });
     action("record-switch", async (params, { actor, companyId }) => {
@@ -249,13 +358,17 @@ const plugin = definePlugin({
       const agent = await getAgent(str(params, "agentId", UUID), companyId);
       if (!agent) throw new Error("Agent not found.");
       const restoreRevisionId = typeof params.restoreRevisionId === "string" && UUID.test(params.restoreRevisionId) ? params.restoreRevisionId : null;
+      const appliedRevisionId = typeof params.appliedRevisionId === "string" && UUID.test(params.appliedRevisionId) ? params.appliedRevisionId : null;
       const record = await service.recordSwitch({
         companyId,
         agent,
         fromProviderId: typeof params.fromProviderId === "string" ? params.fromProviderId : null,
         toProviderId: str(params, "toProviderId", PROVIDER_ID),
+        fromModel: typeof params.fromModel === "string" && MODEL.test(params.fromModel) ? params.fromModel : null,
+        toModel: typeof params.toModel === "string" && MODEL.test(params.toModel) ? params.toModel : null,
         kind: params.kind === "restore" ? "restore" : "failover",
         restoreRevisionId,
+        appliedRevisionId,
         actorUserId: userId,
         reason: typeof params.reason === "string" ? params.reason : "",
       });

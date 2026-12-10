@@ -33,13 +33,14 @@ type AgentRow = {
   currentProviderId: string | null;
   currentBlocked: string | null;
   activeRuns: number;
-  recommendation: { kind: "failover" | "restore"; providerId: string; reason: string } | null;
+  recommendation: { kind: "failover" | "restore"; providerId: string; model: string | null; reason: string } | null;
   hold: string | null;
-  lastSwitch: { at: string; fromProviderId: string | null; toProviderId: string; kind: string } | null;
+  lastSwitch: { at: string; fromProviderId: string | null; toProviderId: string; toModel: string | null; kind: string; automatic: boolean } | null;
   lastFailedIssueId: string | null;
 };
 type Overview = {
-  mode: "observe" | "assist";
+  mode: "observe" | "assist" | "auto";
+  autoSwitch: { ready: boolean; detail: string };
   generatedAt: string;
   providers: Provider[];
   agents: AgentRow[];
@@ -50,12 +51,15 @@ type LedgerEntry = { scopeKey: string; key: string; kind: string; summary: strin
 type Plan = {
   toProviderId: string;
   fromProviderId: string | null;
+  toModel: string;
+  fromModel: string | null;
   patch: { adapterType: string; adapterConfig: Record<string, unknown> };
   warnings: string[];
   kind: "failover" | "restore";
   restoreRevisionId: string | null;
 };
 
+const MODE_LABEL = { observe: "observe only", assist: "switch after confirmation", auto: "automatic switching" } as const;
 const fmt = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : "—");
 const label = (s: string | null) => (s ? s.replaceAll("_", " ") : "—");
 
@@ -127,7 +131,7 @@ export function RouterPage() {
         <div>
           <h1>Smart Router</h1>
           <div className="sr-muted">
-            {data ? `Mode: ${data.mode === "assist" ? "assisted switching" : "observe only"} · updated ${fmt(data.generatedAt)}` : "Loading…"}
+            {data ? `Mode: ${MODE_LABEL[data.mode]} · updated ${fmt(data.generatedAt)}` : "Loading…"}
           </div>
         </div>
         <button className="sr-btn" onClick={refreshAll}>Refresh</button>
@@ -155,13 +159,15 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
   const [error, setError] = useState<string | null>(null);
   const providerName = (id: string | null) => data.providers.find((p) => p.id === id)?.displayName ?? id ?? "unknown";
 
-  async function apply(agent: AgentRow, kind: "failover" | "restore", targetProviderId: string) {
+  const target = (providerId: string | null, model: string | null) => `${providerName(providerId)}${model ? ` · ${model}` : ""}`;
+
+  async function apply(agent: AgentRow, kind: "failover" | "restore", targetProviderId: string, targetModel: string | null) {
     setError(null);
     setBusy(agent.agentId);
     try {
-      const plan = (await planSwitch({ agentId: agent.agentId, kind, targetProviderId })) as Plan;
+      const plan = (await planSwitch({ agentId: agent.agentId, kind, targetProviderId, targetModel })) as Plan;
       const lines = [
-        `${kind === "restore" ? "Restore" : "Switch"} ${agent.name} from ${providerName(plan.fromProviderId)} to ${providerName(plan.toProviderId)}?`,
+        `${kind === "restore" ? "Restore" : "Switch"} ${agent.name} from ${target(plan.fromProviderId, plan.fromModel)} to ${target(plan.toProviderId, plan.toModel)}?`,
         "",
         `Adapter: ${plan.patch.adapterType}, model: ${String(plan.patch.adapterConfig.model ?? "unchanged")}`,
         ...plan.warnings,
@@ -177,18 +183,22 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
         restoreRevisionId = kind === "failover" ? await latestRevisionId(agent.agentId).catch(() => null) : null;
         await patchAdapter(agent.agentId, plan.patch, await configurationRevision(agent.agentId));
       }
+      const appliedRevisionId = await latestRevisionId(agent.agentId).catch(() => null);
       await recordSwitch({
         agentId: agent.agentId,
         fromProviderId: plan.fromProviderId,
         toProviderId: plan.toProviderId,
+        fromModel: plan.fromModel,
+        toModel: plan.toModel,
         kind,
         restoreRevisionId,
+        appliedRevisionId,
         reason: agent.recommendation?.reason ?? "operator decision",
       });
       if (kind === "failover" && agent.lastFailedIssueId && window.confirm("Wake the agent now so it continues its interrupted task on the new provider?")) {
         await wake(agent.agentId, "Smart Router: continue after provider switch");
       }
-      toast({ title: `${agent.name} now uses ${providerName(plan.toProviderId)}`, tone: "success" });
+      toast({ title: `${agent.name} now uses ${target(plan.toProviderId, plan.toModel)}`, tone: "success" });
       onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Switch failed");
@@ -199,7 +209,13 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
 
   return (
     <section>
-      {data.mode !== "assist" && <p className="sr-notice">Observe mode: recommendations are shown but switching is disabled. Change the mode in Settings.</p>}
+      {data.mode === "observe" && <p className="sr-notice">Observe mode: recommendations are shown but switching is disabled. Change the mode in Settings.</p>}
+      {data.mode === "auto" && (
+        <p className={data.autoSwitch.ready ? "sr-notice" : "sr-error"}>
+          Automatic switching is on: when a model or CLI reaches a limit, idle agents move to the next model, then the next CLI, and return once the limit resets.
+          {data.autoSwitch.ready ? "" : ` Status: ${data.autoSwitch.detail}`}
+        </p>
+      )}
       {error && <p className="sr-error" role="alert">{error}</p>}
       <div className="sr-table-wrap">
         <table>
@@ -213,18 +229,18 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
                 <td>{providerName(a.currentProviderId)}<div className="sr-muted">{a.adapterType}{a.model ? ` · ${a.model}` : ""}</div></td>
                 <td>
                   {a.activeRuns ? <span className="sr-pill sr-ok"><span className="sr-dot" />running</span> : a.currentBlocked ? <span className="sr-pill sr-bad"><span className="sr-dot" />{label(a.currentBlocked)}</span> : <span className="sr-muted">ready</span>}
-                  {a.lastSwitch && <div className="sr-muted">last switch {fmt(a.lastSwitch.at)}</div>}
+                  {a.lastSwitch && <div className="sr-muted">last switch {fmt(a.lastSwitch.at)}{a.lastSwitch.automatic ? " (automatic)" : ""}</div>}
                 </td>
                 <td>
-                  {a.recommendation ? <>{a.recommendation.kind === "restore" ? "Restore" : "Switch to"} <strong>{providerName(a.recommendation.providerId)}</strong><div className="sr-muted">{a.recommendation.reason}</div></> : <span className="sr-muted">—</span>}
+                  {a.recommendation ? <>{a.recommendation.kind === "restore" ? "Restore" : "Switch to"} <strong>{target(a.recommendation.providerId, a.recommendation.model)}</strong><div className="sr-muted">{a.recommendation.reason}</div></> : <span className="sr-muted">—</span>}
                   {a.hold && <div className="sr-muted">On hold: {a.hold}</div>}
                 </td>
                 <td>
                   {a.recommendation && (
                     <button
                       className="sr-btn sr-btn-primary"
-                      disabled={data.mode !== "assist" || busy !== null || a.activeRuns > 0 || Boolean(a.hold)}
-                      onClick={() => apply(a, a.recommendation!.kind, a.recommendation!.providerId)}
+                      disabled={data.mode === "observe" || busy !== null || a.activeRuns > 0 || Boolean(a.hold)}
+                      onClick={() => apply(a, a.recommendation!.kind, a.recommendation!.providerId, a.recommendation!.model)}
                     >
                       {busy === a.agentId ? "Applying…" : a.recommendation.kind === "restore" ? "Restore" : "Switch"}
                     </button>
@@ -378,7 +394,7 @@ function Settings({ onChanged }: { onChanged: () => void }) {
     <section>
       <p className="sr-muted">
         Versioned configuration (schemaVersion 1): providers, fallback chain, per-agent policies (keyed by agent id), task rules, failover timings and the paid-API budget.
-        Provider overlays may only set model and effort-style keys; permission, sandbox, command and environment keys are rejected.
+        Set "mode" to "auto" for automatic switching (needs the Paperclip API key in the plugin settings), "assist" to confirm each switch, or "observe". Each provider lists its models in fallback order; "modelFailover": false skips model-level fallback. Provider overlays may only set model and effort-style keys; permission, sandbox, command and environment keys are rejected.
       </p>
       <textarea aria-label="Smart Router configuration" value={text ?? ""} onChange={(e) => setText(e.target.value)} spellCheck={false} />
       <div className="sr-actions">

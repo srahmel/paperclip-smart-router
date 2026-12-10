@@ -1,6 +1,6 @@
 import { canAfford, type BudgetState } from "./budget.ts";
-import { unavailability } from "./state.ts";
-import type { Capability, ProviderConfig, RouterConfig, RouterState, RoutingStrategy } from "./types.ts";
+import { describeBlock, pickModel, providerBlock, unavailability } from "./state.ts";
+import type { Capability, ProviderConfig, RouterConfig, RouterState, RoutingStrategy, Target } from "./types.ts";
 
 export interface TaskContext {
   title?: string | null;
@@ -20,6 +20,8 @@ export interface RoutingDecision {
   strategy: RoutingStrategy;
   requires: Capability[];
   selected: string | null;
+  /** Model to use on the selected provider. */
+  selectedModel: string | null;
   reason: string;
   evaluated: CandidateEvaluation[];
 }
@@ -98,6 +100,7 @@ export function decide(input: {
   const candidates = orderCandidates(config, strategy, chain, preferred, policy.manualProvider);
   const evaluated: CandidateEvaluation[] = [];
   let selected: string | null = null;
+  let selectedModel: string | null = null;
 
   for (const provider of candidates) {
     const reasons: string[] = [];
@@ -106,15 +109,7 @@ export function decide(input: {
     if (missing.length) reasons.push(`missing capabilities: ${missing.join(", ")}`);
     if (!provider.models.length) reasons.push("no model configured");
     const blocked = unavailability(state, provider, now);
-    if (blocked) {
-      reasons.push(
-        blocked.reason === "quota_cooldown"
-          ? `quota cooldown until ${blocked.until}${blocked.resetKnown ? "" : " (provider reset unknown)"}`
-          : "until" in blocked
-            ? `${blocked.reason.replace("_", " ")} until ${blocked.until}`
-            : blocked.reason.replace("_", " "),
-      );
-    }
+    if (blocked) reasons.push(describeBlock(blocked));
     if (provider.paid) {
       if (!config.paidApi.enabled) reasons.push("paid API fallback disabled");
       else if (provider.estimatedCostPerRunUsd === undefined) reasons.push("paid provider has no cost estimate");
@@ -125,7 +120,10 @@ export function decide(input: {
     }
     const eligible = reasons.length === 0;
     evaluated.push({ providerId: provider.id, eligible, reasons });
-    if (eligible && !selected) selected = provider.id;
+    if (eligible && !selected) {
+      selected = provider.id;
+      selectedModel = pickModel(state, provider, now);
+    }
   }
 
   const reason = selected
@@ -133,5 +131,44 @@ export function decide(input: {
     : candidates.length
       ? "no eligible provider; work waits for the next reset or an operator decision"
       : "no candidate providers for this policy";
-  return { agentId, strategy, requires, selected, reason, evaluated };
+  return { agentId, strategy, requires, selected, selectedModel, reason, evaluated };
 }
+
+/**
+ * Next target for an agent whose current model or CLI is limited: another
+ * model of the same CLI first (when the CLI is otherwise healthy and model
+ * failover is on), then the next CLI by strategy.
+ */
+export function decideTarget(input: {
+  config: RouterConfig;
+  state: RouterState;
+  budget: BudgetState;
+  agentId: string;
+  now: Date;
+  current: { provider: ProviderConfig; model: string | null } | null;
+  task?: TaskContext;
+}): RoutingDecision {
+  const { config, state, now, current } = input;
+  if (current && current.provider.modelFailover && !current.provider.paid) {
+    const { requires } = effectivePolicy(config, input.agentId, input.task);
+    const missing = requires.filter((c) => !current.provider.capabilities.includes(c));
+    const providerOk = !providerBlock(state, current.provider, now);
+    const model = providerOk && !missing.length ? pickModel(state, current.provider, now, [current.model]) : null;
+    if (model) {
+      const strategy = effectivePolicy(config, input.agentId, input.task).strategy;
+      return {
+        agentId: input.agentId,
+        strategy,
+        requires,
+        selected: current.provider.id,
+        selectedModel: model,
+        reason: `${current.model ?? "the current model"} is limited; ${model} on ${current.provider.displayName} is the next model`,
+        evaluated: [{ providerId: current.provider.id, eligible: true, reasons: [] }],
+      };
+    }
+  }
+  return decide({ ...input, exclude: current ? [current.provider.id] : [] });
+}
+
+export const sameTarget = (a: Target | null, b: Target | null) =>
+  Boolean(a && b && a.providerId === b.providerId && (a.model ?? null) === (b.model ?? null));

@@ -1,0 +1,208 @@
+/**
+ * Model-level failover and automatic switching: per-model limits, the
+ * model-then-CLI fallback order, the home target for restore, anti-flapping
+ * and the loopback-only API client. No real provider or Paperclip API is used.
+ */
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { ConfigError, parseConfig, defaultConfig } from "../src/core/config.ts";
+import { HostApi, HostApiError, parseApiBase } from "../src/host-api.ts";
+import type { AgentSnapshot } from "../src/core/service.ts";
+import type { RouterConfig } from "../src/core/types.ts";
+import { agentId, codexAgent, COMPANY, makeService, quotaFailure } from "./helpers.ts";
+
+const auto = (c: RouterConfig): RouterConfig => ({ ...c, mode: "auto" });
+const asIs = (c: RouterConfig) => c;
+const REV_HOME = "66666666-6666-4666-8666-666666666666";
+const REV_APPLIED = "77777777-7777-4777-8777-777777777777";
+
+async function autoService() {
+  return makeService(auto, undefined, undefined, asIs);
+}
+
+const fail = (service: Awaited<ReturnType<typeof autoService>>["service"], agent: AgentSnapshot, runId: string, extra: Record<string, unknown> = {}) =>
+  service.recordRunFailed({ ...quotaFailure(runId, extra), agentId: agent.id }, agent);
+
+const onModel = (agent: AgentSnapshot, adapterType: string, model: string): AgentSnapshot => ({ ...agent, adapterType, adapterConfig: { model } });
+
+describe("model failover", () => {
+  it("moves to the next model of the same CLI before another CLI", async () => {
+    const { service } = await autoService();
+    const agent = codexAgent(1);
+    const first = await fail(service, agent, "r1");
+    assert.deepEqual([first.decision?.selected, first.decision?.selectedModel], ["codex", "gpt-5.6-sol"]);
+    let ov = await service.overview(COMPANY, [agent]);
+    const codex = ov.providers.find((p) => p.id === "codex")!;
+    assert.equal(codex.eligible, true, "one limited model does not block the CLI");
+    assert.equal(codex.modelLimits.length, 1);
+
+    const second = await fail(service, onModel(agent, "codex_local", "gpt-5.6-sol"), "r2");
+    assert.deepEqual([second.decision?.selected, second.decision?.selectedModel], ["claude", "claude-sonnet-5-5"]);
+    ov = await service.overview(COMPANY, [agent]);
+    assert.equal(ov.providers.find((p) => p.id === "codex")!.blockedReason, "all_models_limited");
+  });
+
+  it("charges the whole subscription when model failover is off", async () => {
+    const { service } = await makeService(auto);
+    const r = await fail(service, codexAgent(1), "r1");
+    assert.equal(r.decision?.selected, "claude");
+  });
+
+  it("tries a listed model when the agent runs on an unlisted one", async () => {
+    const { service } = await autoService();
+    const r = await fail(service, onModel(codexAgent(1), "codex_local", "gpt-5.5"), "r1");
+    assert.deepEqual([r.decision?.selected, r.decision?.selectedModel], ["codex", "gpt-6.2-sol"]);
+  });
+
+  it("a success clears only the model that succeeded", async () => {
+    const { service } = await autoService();
+    const agent = codexAgent(1);
+    await fail(service, agent, "r1");
+    await fail(service, onModel(agent, "codex_local", "gpt-5.6-sol"), "r2");
+    await service.recordRunSucceeded({ companyId: COMPANY, agentId: agent.id, runId: "r3" }, onModel(agent, "codex_local", "gpt-5.6-sol"));
+    const ov = await service.overview(COMPANY, [agent]);
+    const codex = ov.providers.find((p) => p.id === "codex")!;
+    assert.equal(codex.eligible, true);
+    assert.deepEqual(codex.modelLimits.map((l) => l!.model), ["gpt-6.2-sol"]);
+  });
+
+  it("uses reset times only when the provider reported them", async () => {
+    const { service } = await autoService();
+    const reset = "2026-12-10T13:00:00.000Z";
+    await fail(service, codexAgent(1), "r1", { retryNotBefore: reset });
+    const ov = await service.overview(COMPANY, [codexAgent(1)]);
+    const limit = ov.providers.find((p) => p.id === "codex")!.modelLimits[0]!;
+    assert.equal(limit.resetAt, reset);
+    assert.equal(limit.cooldownSource, "provider");
+    await fail(service, onModel(codexAgent(2), "codex_local", "gpt-5.6-sol"), "r2");
+    const unknown = (await service.overview(COMPANY, [])).providers.find((p) => p.id === "codex")!.modelLimits.find((l) => l!.model === "gpt-5.6-sol")!;
+    assert.equal(unknown.resetAt, null);
+    assert.equal(unknown.cooldownSource, "configured_default");
+  });
+});
+
+describe("automatic switching", () => {
+  it("plans a failover with the failed run to retry, then a restore when the limit resets", async () => {
+    const { service, clock } = await autoService();
+    const agent = codexAgent(1);
+    await fail(service, agent, "11111111-aaaa-4aaa-8aaa-111111111111");
+    const [failover, ...rest] = await service.autoActions(COMPANY, [agent]);
+    assert.equal(rest.length, 0);
+    assert.equal(failover.kind, "failover");
+    assert.deepEqual(failover.patch, { adapterType: "codex_local", adapterConfig: { model: "gpt-5.6-sol" } });
+    assert.equal(failover.failedRunId, "11111111-aaaa-4aaa-8aaa-111111111111");
+
+    await service.recordSwitch({ companyId: COMPANY, agent, fromProviderId: "codex", toProviderId: "codex", fromModel: "gpt-6.2-sol", toModel: "gpt-5.6-sol", kind: "failover", restoreRevisionId: REV_HOME, appliedRevisionId: REV_APPLIED, actorUserId: null, automatic: true, reason: "limit" });
+    const moved = onModel(agent, "codex_local", "gpt-5.6-sol");
+    assert.equal((await service.autoActions(COMPANY, [moved])).length, 0, "nothing to do while the home model is limited");
+
+    clock.advance(3600 + 60);
+    await service.tick();
+    const [restore] = await service.autoActions(COMPANY, [moved]);
+    assert.equal(restore.kind, "restore");
+    assert.equal(restore.toModel, "gpt-6.2-sol");
+    assert.equal(restore.restoreRevisionId, REV_HOME, "exact rollback to the configuration before the first failover");
+    assert.equal(restore.expectedRevisionId, REV_APPLIED, "only when nobody changed the agent since");
+
+    await service.recordSwitch({ companyId: COMPANY, agent: moved, fromProviderId: "codex", toProviderId: "codex", fromModel: "gpt-5.6-sol", toModel: "gpt-6.2-sol", kind: "restore", restoreRevisionId: REV_HOME, appliedRevisionId: null, actorUserId: null, automatic: true, reason: "reset" });
+    const row = (await service.overview(COMPANY, [agent])).agents[0];
+    assert.equal(row.home, null);
+    assert.equal(row.recommendation, null);
+  });
+
+  it("returns to the original CLI and model after a chain of failovers", async () => {
+    const { service, clock } = await autoService();
+    const agent = codexAgent(1);
+    await fail(service, agent, "r1");
+    await service.recordSwitch({ companyId: COMPANY, agent, fromProviderId: "codex", toProviderId: "codex", fromModel: "gpt-6.2-sol", toModel: "gpt-5.6-sol", kind: "failover", restoreRevisionId: REV_HOME, appliedRevisionId: null, actorUserId: null, automatic: true, reason: "a" });
+    const second = onModel(agent, "codex_local", "gpt-5.6-sol");
+    await fail(service, second, "r2");
+    await service.recordSwitch({ companyId: COMPANY, agent: second, fromProviderId: "codex", toProviderId: "claude", fromModel: "gpt-5.6-sol", toModel: "claude-sonnet-5-5", kind: "failover", restoreRevisionId: REV_APPLIED, appliedRevisionId: null, actorUserId: null, automatic: true, reason: "b" });
+    clock.advance(3600 + 60);
+    await service.tick();
+    const [restore] = await service.autoActions(COMPANY, [onModel(agent, "claude_local", "claude-sonnet-5-5")]);
+    assert.deepEqual([restore.toProviderId, restore.toModel, restore.restoreRevisionId], ["codex", "gpt-6.2-sol", REV_HOME]);
+  });
+
+  it("switches every idle agent of a limited model, but never one with an active run", async () => {
+    const { service } = await autoService();
+    const a1 = codexAgent(1);
+    const a2 = codexAgent(2);
+    const a3 = codexAgent(3);
+    await service.recordRunStarted({ companyId: COMPANY, agentId: a3.id, runId: "busy" }, a3);
+    await fail(service, a1, "r1");
+    const actions = await service.autoActions(COMPANY, [a1, a2, a3]);
+    assert.deepEqual(actions.map((a) => a.agent.id).sort(), [a1.id, a2.id].sort(), "the shared limit moves idle agents proactively");
+    assert.equal(actions.find((a) => a.agent.id === a2.id)!.failedRunId, null, "no run to retry for an agent that did not fail");
+  });
+
+  it("does nothing outside auto mode", async () => {
+    const { service } = await makeService((c) => ({ ...c, mode: "assist" }), undefined, undefined, asIs);
+    await fail(service, codexAgent(1), "r1");
+    assert.equal((await service.autoActions(COMPANY, [codexAgent(1)])).length, 0);
+  });
+
+  it("caps switches per hour and delays restores to prevent flapping", async () => {
+    const { service, clock } = await makeService((c) => ({ ...c, mode: "auto", failover: { ...c.failover, maxSwitchesPerAgentPerHour: 1, unknownResetCooldownSec: 7200 } }), undefined, undefined, asIs);
+    const agent = codexAgent(1);
+    await fail(service, agent, "r1");
+    await service.recordSwitch({ companyId: COMPANY, agent, fromProviderId: "codex", toProviderId: "codex", fromModel: "gpt-6.2-sol", toModel: "gpt-5.6-sol", kind: "failover", restoreRevisionId: null, appliedRevisionId: null, actorUserId: null, automatic: true, reason: "a" });
+    const moved = onModel(agent, "codex_local", "gpt-5.6-sol");
+    await fail(service, moved, "r2");
+    assert.equal((await service.autoActions(COMPANY, [moved])).length, 0, "hourly cap reached");
+    const row = (await service.overview(COMPANY, [moved])).agents[0];
+    assert.match(row.hold ?? "", /switches in the last hour/);
+    clock.advance(3601);
+    assert.equal((await service.autoActions(COMPANY, [moved]))[0]?.toProviderId, "claude");
+  });
+
+  it("stops automatic restore when a person changed the agent", async () => {
+    const { service, sink } = await autoService();
+    const agent = codexAgent(1);
+    await fail(service, agent, "r1");
+    await service.recordSwitch({ companyId: COMPANY, agent, fromProviderId: "codex", toProviderId: "codex", fromModel: "gpt-6.2-sol", toModel: "gpt-5.6-sol", kind: "failover", restoreRevisionId: REV_HOME, appliedRevisionId: REV_APPLIED, actorUserId: null, automatic: true, reason: "a" });
+    await service.abandonHome(COMPANY, agent, "changed manually");
+    const row = (await service.overview(COMPANY, [onModel(agent, "codex_local", "gpt-5.6-sol")])).agents[0];
+    assert.equal(row.home, null);
+    assert.ok(sink.some((e) => e.type === "auto_switch_skipped"));
+  });
+});
+
+describe("configuration", () => {
+  it("accepts auto mode and validates model preferences", () => {
+    assert.equal(parseConfig({ ...defaultConfig(), mode: "auto" }).mode, "auto");
+    assert.throws(() => parseConfig({ ...defaultConfig(), mode: "yolo" }), ConfigError);
+    assert.throws(() => parseConfig({ ...defaultConfig(), agentPolicies: { [agentId(1)]: { preferredModel: "gpt-6.2-sol" } } }), /preferredModel requires preferredProvider/);
+    const ok = parseConfig({ ...defaultConfig(), agentPolicies: { [agentId(1)]: { preferredProvider: "claude", preferredModel: "claude-opus-5-5" } } });
+    assert.equal(ok.agentPolicies[agentId(1)].preferredModel, "claude-opus-5-5");
+  });
+});
+
+describe("Paperclip API client", () => {
+  it("only accepts loopback addresses without credentials", () => {
+    assert.equal(parseApiBase("http://127.0.0.1:3100/"), "http://127.0.0.1:3100");
+    assert.equal(parseApiBase("http://localhost:3100"), "http://localhost:3100");
+    for (const bad of ["http://10.0.0.5:3100", "https://example.com", "file:///etc/passwd", "http://user:pw@127.0.0.1:3100", "http://127.0.0.1.example.com", ""]) {
+      assert.throws(() => parseApiBase(bad), HostApiError, bad);
+    }
+  });
+
+  it("sends the key only as a bearer header and keeps it out of errors", async () => {
+    const key = "pcp_board_secret_value";
+    let seen: { url: string; headers: Record<string, string> } | null = null;
+    const api = new HostApi("http://127.0.0.1:3100", async () => key, async (url, init) => {
+      seen = { url, headers: init.headers };
+      return { ok: false, status: 403, text: async () => JSON.stringify({ error: "Board access required" }) };
+    });
+    await assert.rejects(api.patchAdapter(agentId(1), { adapterType: "codex_local", adapterConfig: { model: "x" } }), (err: Error) => {
+      assert.ok(!err.message.includes(key));
+      assert.match(err.message, /Board access required/);
+      return true;
+    });
+    assert.equal(seen!.headers.Authorization, `Bearer ${key}`);
+    assert.equal(seen!.url, `http://127.0.0.1:3100/api/agents/${agentId(1)}`);
+    await assert.rejects(api.rollback(agentId(1), "x"), /invalid revision id/);
+    await assert.rejects(api.latestRevisionId("not-a-uuid"), /invalid agent id/);
+    await assert.rejects(api.retryFailedRun(agentId(1), "../../admin"), /invalid run id/);
+  });
+});

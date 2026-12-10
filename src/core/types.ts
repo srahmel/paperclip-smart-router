@@ -28,7 +28,12 @@ export const ROUTING_STRATEGIES = [
 export type RoutingStrategy = (typeof ROUTING_STRATEGIES)[number];
 
 export type AuthType = "cli_subscription" | "local" | "api_key";
-export type RouterMode = "observe" | "assist";
+/**
+ * observe: record only. assist: an operator confirms each switch.
+ * auto: the worker applies failover and restore itself through Paperclip's
+ * revisioned agent configuration API.
+ */
+export type RouterMode = "observe" | "assist" | "auto";
 
 export interface ProviderConfig {
   /** Stable identifier, e.g. "codex". */
@@ -44,7 +49,14 @@ export interface ProviderConfig {
   configIncludes?: string;
   /** Overlay applied to the agent's adapter configuration when switching. */
   adapterConfig: Record<string, unknown>;
+  /** Ordered models. The first is used when switching to this provider. */
   models: string[];
+  /**
+   * When true (default), a quota, rate-limit or model error is first charged
+   * to the model that reported it, and the agent moves to the next model of
+   * the same CLI before it moves to another CLI.
+   */
+  modelFailover: boolean;
   /** Quota is shared by every provider and agent that uses this profile. */
   subscriptionProfile: string;
   /** Lower value = preferred. */
@@ -68,6 +80,8 @@ export interface AgentPolicy {
   manualProvider?: string;
   /** Provider the agent should return to once it is available again. */
   preferredProvider?: string;
+  /** Model to use on the preferred provider; defaults to its first model. */
+  preferredModel?: string;
 }
 
 export interface TaskRule {
@@ -139,6 +153,15 @@ export type QuotaStatus = "available" | "exhausted" | "rate_limited" | "unknown"
 export type AuthStatus = "ok" | "expired" | "unknown";
 export type HealthStatus = "healthy" | "degraded" | "unavailable" | "unknown";
 
+export interface ModelLimit {
+  model: string;
+  status: "exhausted" | "rate_limited" | "unavailable";
+  resetAt: string | null;
+  cooldownUntil: string;
+  cooldownSource: ResetSource;
+  updatedAt: string;
+}
+
 export interface ProfileState {
   profile: string;
   quota: QuotaStatus;
@@ -149,6 +172,8 @@ export interface ProfileState {
   cooldownSource: ResetSource | null;
   auth: AuthStatus;
   updatedAt: string | null;
+  /** Limits that apply to one model of this subscription only. */
+  models: Record<string, ModelLimit>;
 }
 
 export interface FailureRecord {
@@ -180,17 +205,36 @@ export interface AgentRoutingState {
   lastProviderId: string | null;
   lastFailedRunId: string | null;
   lastFailedIssueId: string | null;
+  /** Where the agent ran before its first failover; restored when available. */
+  home: HomeTarget | null;
+}
+
+export interface HomeTarget {
+  providerId: string;
+  model: string | null;
+  /** Configuration revision from before the first failover (exact restore). */
+  revisionId: string | null;
+}
+
+export interface Target {
+  providerId: string;
+  model: string | null;
 }
 
 export interface SwitchRecord {
   at: string;
   fromProviderId: string | null;
   toProviderId: string;
+  fromModel: string | null;
+  toModel: string | null;
   reason: string;
   actorUserId: string | null;
   /** Revision to roll back to for an exact restore, when one existed. */
   restoreRevisionId: string | null;
+  /** Revision Paperclip created for this switch, when known. */
+  appliedRevisionId: string | null;
   kind: "failover" | "restore";
+  automatic: boolean;
 }
 
 export interface RouterState {
@@ -214,6 +258,7 @@ export interface RoutingEvent {
     | "budget_denied"
     | "ledger_reconcile"
     | "config_changed"
+    | "auto_switch_skipped"
     | "provider_reset";
   companyId: string | null;
   agentId: string | null;

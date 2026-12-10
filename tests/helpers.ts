@@ -25,7 +25,10 @@ export class Clock {
   }
 }
 
-export async function makeService(configPatch: (c: RouterConfig) => RouterConfig = (c) => c, store = new MemoryStore(), clock = new Clock()) {
+/** Scenario tests treat each subscription as one quota pool unless a test opts into model failover. */
+export const subscriptionWide = (c: RouterConfig): RouterConfig => ({ ...c, providers: c.providers.map((p) => ({ ...p, modelFailover: false })) });
+
+export async function makeService(configPatch: (c: RouterConfig) => RouterConfig = (c) => c, store = new MemoryStore(), clock = new Clock(), base: (c: RouterConfig) => RouterConfig = subscriptionWide) {
   const sink: RoutingEvent[] = [];
   const logs: string[] = [];
   let n = 0;
@@ -38,7 +41,7 @@ export async function makeService(configPatch: (c: RouterConfig) => RouterConfig
     },
     log: (level, message, meta) => logs.push(JSON.stringify({ level, message, meta })),
   });
-  await service.saveConfig(configPatch(defaultConfig()), null);
+  await service.saveConfig(configPatch(base(defaultConfig())), null);
   return { service, store, clock, sink, logs };
 }
 
