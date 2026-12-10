@@ -518,15 +518,13 @@ function CliPanel({ providers, onChanged }: { providers: Provider[]; onChanged: 
       const list = parseAdapterList(await adapterList(companyId)).filter((a) => isLocalCli(a.type));
       setAdapters(list);
       const next: Record<string, LoginSignal> = {};
-      for (const type of routerTypes) {
-        next[type] = parseLoginSignal(await loginSignal(companyId, type).catch(() => null));
-        // Feed the result to the router so a CLI without a login is not chosen as a fallback.
-        await recordLogin({ adapterType: type, signal: trustedLoginSignal(type, next[type]) });
-      }
+      for (const type of routerTypes) next[type] = parseLoginSignal(await loginSignal(companyId, type).catch(() => null));
       setLogins(next);
+      // Feed the results to the router so a CLI without a login is not chosen as a fallback.
+      for (const type of routerTypes) await recordLogin({ adapterType: type, signal: trustedLoginSignal(type, next[type]) });
       onChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Check failed");
+      setError(`Check incomplete: ${err instanceof Error ? err.message : "request failed"}`);
     }
   }
 
