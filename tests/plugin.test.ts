@@ -178,6 +178,19 @@ describe("plugin worker", () => {
       }
     });
 
+    it("explains a rejected key when a switch is pending", async () => {
+      const { h, restore } = await autoSetup();
+      try {
+        globalThis.fetch = (async () => ({ ok: false, status: 401, text: async () => JSON.stringify({ error: "Agent token did not verify; obtain fresh credentials and retry" }) })) as never;
+        await h.emit("agent.run.failed", { ...failed(RUN, "provider_quota", "usage limit"), runId: RUN }, { companyId: COMPANY });
+        const overview = await h.getData<{ autoSwitch: { ready: boolean; detail: string } }>("overview", { companyId: COMPANY });
+        assert.equal(overview.autoSwitch.ready, false);
+        assert.match(overview.autoSwitch.detail, /rejected the API key \(HTTP 401\).*board API key/);
+      } finally {
+        restore();
+      }
+    });
+
     it("keeps switching manual and reports why when no API key is configured", async () => {
       const { h, calls, restore } = await autoSetup(false);
       try {

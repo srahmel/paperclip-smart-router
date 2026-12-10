@@ -173,6 +173,16 @@ const plugin = definePlugin({
       }
     };
 
+    /** Turns a Paperclip API failure into an operator-facing message; a rejected key gets a clear hint. */
+    const describeApiError = (err: unknown, prefix: string) => {
+      const status = err instanceof HostApiError ? err.status : 0;
+      const raw = err instanceof Error ? err.message : "";
+      if (status === 401 || status === 403 || /token did not verify|unauthori[sz]ed/i.test(raw)) {
+        return `Paperclip rejected the API key${status ? ` (HTTP ${status})` : ""}. It must be a Paperclip board API key (created with scripts/enable-auto-switch.ps1), not an OpenAI, Anthropic or other provider key.`;
+      }
+      return `${prefix}: ${raw ? redactText(raw, 200) : "error"}`;
+    };
+
     const KEY_CHECK_INTERVAL_MS = 10 * 60_000;
     const keyChecks = new Map<string, number>();
     /**
@@ -193,13 +203,7 @@ const plugin = definePlugin({
         await access.api.configurationRevision(agents[0].id);
         service.autoStatus = { ready: true, detail: `API key works (checked ${new Date().toISOString().slice(11, 16)} UTC).` };
       } catch (err) {
-        const status = err instanceof HostApiError ? err.status : 0;
-        service.autoStatus = {
-          ready: false,
-          detail: status === 401 || status === 403
-            ? `Paperclip rejected the API key (HTTP ${status}). It must be a Paperclip board API key (created with scripts/enable-auto-switch.ps1), not an OpenAI, Anthropic or other provider key.`
-            : `The API key could not be checked: ${err instanceof Error ? redactText(err.message, 200) : "error"}`,
-        };
+        service.autoStatus = { ready: false, detail: describeApiError(err, "The API key could not be checked") };
       }
     };
 
@@ -226,7 +230,7 @@ const plugin = definePlugin({
             await executeAuto(access.api, companyId, action);
             service.autoStatus = { ready: true, detail: "Last automatic switch succeeded." };
           } catch (err) {
-            const detail = err instanceof Error ? redactText(err.message, 200) : "unknown error";
+            const detail = describeApiError(err, "Automatic switch failed");
             service.autoStatus = { ready: false, detail };
             ctx.logger.error("automatic switch failed", { agentId: action.agent.id, error: detail });
           }

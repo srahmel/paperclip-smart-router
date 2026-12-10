@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1 – 2026-12-11
+
+- A key that Paperclip rejects now shows the same clear message when a switch is pending, not only during the background check. It says to use a Paperclip board API key, not a provider key.
+
 ## 0.4.0 – 2026-12-11
 
 - Added a **Priorities** editor on the Settings tab:
