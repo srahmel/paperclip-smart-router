@@ -7,7 +7,7 @@ The configuration is edited on the Smart Router page (**Settings** tab) and stor
 ```jsonc
 {
   "schemaVersion": 1,
-  "mode": "assist",                  // "observe": recommendations only; "assist": operator confirms switches; "auto": switches automatically (needs the API key, see operations)
+  "mode": "assist",                  // "observe": recommendations only; "assist": operator confirms switches; "auto": switches automatically; REQUIRES the API key (see operations), without it nothing is switched
   "defaultStrategy": "subscription_first",
   "defaultChain": ["codex", "claude", "gemini", "ollama", "paid_api"],
   "defaultRequires": ["tools", "connector_tools"],

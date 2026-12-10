@@ -36,6 +36,11 @@ The install runs `migrations/001_routing_events.sql` in the namespace `plugin_sm
 
 ## Enable automatic switching
 
+> [!IMPORTANT]
+> **The API key is required for automatic switching.** Paperclip's plugin interface has no permission to change an agent's CLI or model, so the router uses a dedicated board API key to make that change through Paperclip's own API. Without the key, `"mode": "auto"` does not switch anything: the Agents tab shows a red notice, the router only recommends the next target, and agents wait for the provider's reset unless a board user clicks **Switch**.
+>
+> The key carries the rights of the admin who creates it. It is stored only in Paperclip's secret store, expires (90 days by default) and is used only for agent configuration, rollback and wakeup calls on `127.0.0.1`. Once Paperclip adds the [proposed plugin capability](upstream-agents-adapter-capability.md), the key is no longer needed.
+
 1. Keep the Paperclip CLI signed in as an instance admin (see above).
 2. From the Paperclip checkout, run the setup script. It creates a dedicated board API key (expiring after 90 days by default), stores it as a Paperclip secret and binds it to the plugin. The key is never printed.
 
