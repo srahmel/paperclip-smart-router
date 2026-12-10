@@ -64,3 +64,8 @@ export async function rollback(agentId: string, revisionId: string) {
 export async function wake(agentId: string, reason: string) {
   return request<Json>("POST", agentPath(agentId) + "/wakeup", { source: "on_demand", triggerDetail: "manual", reason, forceFreshSession: true });
 }
+
+/** Models Paperclip reports for an adapter (what the CLI supports, not what a subscription allows). */
+export async function adapterModels(companyId: string, adapterType: string): Promise<unknown> {
+  return request<unknown>("GET", "/companies/" + encodeURIComponent(companyId) + "/adapters/" + encodeURIComponent(adapterType) + "/models");
+}

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1 – 2026-12-11
+
+- Added **Detect models** on the Settings tab. It reads the models Paperclip reports for each CLI and lets the operator tick and order the models the router may use. Changes go into the configuration editor and apply on save.
+
 ## 0.2.0 – 2026-12-10
 
 - Added automatic switching (`"mode": "auto"`). When a model or CLI reaches a limit, idle agents move to the next target without an operator click, and the interrupted run is retried on the new model. Agents return to their original model and CLI once the limit resets, by exact rollback to the recorded configuration revision.

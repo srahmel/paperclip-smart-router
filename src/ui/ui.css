@@ -28,3 +28,6 @@
 .sr-events li { list-style: none; padding: .4rem 0; border-bottom: 1px solid var(--border); }
 .sr-widget { display: grid; gap: .35rem; font-size: .85rem; color: var(--foreground); }
 .sr-widget-row { display: flex; justify-content: space-between; gap: .5rem; }
+.sr-card { border: 1px solid var(--border); border-radius: .5rem; padding: .75rem; margin-bottom: .75rem; }
+.sr-models { border: 1px solid var(--border); border-radius: .375rem; margin: .5rem 0; padding: .5rem .75rem; max-height: 16rem; overflow: auto; }
+.sr-model { display: flex; align-items: center; gap: .5rem; font-size: .85rem; padding: .1rem 0; }

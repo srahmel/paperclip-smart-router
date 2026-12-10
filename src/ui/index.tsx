@@ -1,6 +1,7 @@
 import { useHostContext, useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
 import { useEffect, useState } from "react";
-import { configurationRevision, latestRevisionId, patchAdapter, rollback, wake } from "./api.ts";
+import { adapterModels, configurationRevision, latestRevisionId, patchAdapter, rollback, wake } from "./api.ts";
+import { detectable, modelRows, moveUp, parseModelListing, toggleModel, withProviderModels } from "../core/models.ts";
 import styles from "./ui.css";
 
 const ROUTE = "smart-router";
@@ -396,6 +397,7 @@ function Settings({ onChanged }: { onChanged: () => void }) {
         Versioned configuration (schemaVersion 1): providers, fallback chain, per-agent policies (keyed by agent id), task rules, failover timings and the paid-API budget.
         Set "mode" to "auto" for automatic switching (needs the Paperclip API key in the plugin settings), "assist" to confirm each switch, or "observe". Each provider lists its models in fallback order; "modelFailover": false skips model-level fallback. Provider overlays may only set model and effort-style keys; permission, sandbox, command and environment keys are rejected.
       </p>
+      {text !== null && <ModelDetector text={text} onChange={setText} />}
       <textarea aria-label="Smart Router configuration" value={text ?? ""} onChange={(e) => setText(e.target.value)} spellCheck={false} />
       <div className="sr-actions">
         <button className="sr-btn sr-btn-primary" onClick={submit} disabled={text === null}>Save configuration</button>
@@ -405,3 +407,91 @@ function Settings({ onChanged }: { onChanged: () => void }) {
     </section>
   );
 }
+
+type ConfigProvider = { id: string; displayName?: string; adapterType: string; configIncludes?: string; paid?: boolean; models?: string[] };
+
+/**
+ * Reads the models Paperclip reports for each provider's adapter and lets the
+ * operator choose which ones the router may use, in fallback order. Changes
+ * go into the configuration editor below and take effect only when saved.
+ */
+function ModelDetector({ text, onChange }: { text: string; onChange: (text: string) => void }) {
+  const { companyId } = useHostContext();
+  const [detected, setDetected] = useState<Record<string, string[] | { error: string }> | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  let providers: ConfigProvider[] = [];
+  let parseError: string | null = null;
+  try {
+    const parsed = JSON.parse(text) as { providers?: ConfigProvider[] };
+    providers = Array.isArray(parsed.providers) ? parsed.providers : [];
+  } catch {
+    parseError = "Fix the JSON below to edit models here.";
+  }
+
+  async function detect() {
+    if (!companyId) return;
+    setBusy(true);
+    setError(null);
+    const out: Record<string, string[] | { error: string }> = {};
+    for (const adapterType of [...new Set(providers.filter(detectable).map((p) => p.adapterType))]) {
+      try {
+        out[adapterType] = parseModelListing(await adapterModels(companyId, adapterType));
+      } catch (err) {
+        out[adapterType] = { error: err instanceof Error ? err.message : "not available" };
+      }
+    }
+    setDetected(out);
+    setBusy(false);
+  }
+
+  function update(providerId: string, models: string[]) {
+    try {
+      onChange(withProviderModels(text, providerId, models));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update the configuration.");
+    }
+  }
+
+  return (
+    <div className="sr-card">
+      <div className="sr-actions">
+        <strong>Models</strong>
+        <button className="sr-btn" onClick={detect} disabled={busy || Boolean(parseError) || !companyId}>{busy ? "Detecting…" : "Detect models"}</button>
+      </div>
+      <p className="sr-muted">
+        Paperclip reports the models each CLI supports, not which ones your subscription includes or how much quota is left.
+        Tick the models the router may use; the order is the fallback order. Click <strong>Save configuration</strong> to apply.
+      </p>
+      {parseError && <p className="sr-error">{parseError}</p>}
+      {error && <p className="sr-error" role="alert">{error}</p>}
+      {detected && !parseError && providers.map((p) => {
+        const configured = Array.isArray(p.models) ? p.models : [];
+        if (!detectable(p)) {
+          return <div key={p.id} className="sr-muted">{p.displayName ?? p.id}: models are not detected for this provider ({configured.join(", ") || "none configured"}).</div>;
+        }
+        const result = detected[p.adapterType];
+        if (!result || !Array.isArray(result)) {
+          return <div key={p.id} className="sr-error">{p.displayName ?? p.id}: {result && "error" in result ? result.error : "no result"}</div>;
+        }
+        return (
+          <fieldset key={p.id} className="sr-models">
+            <legend>{p.displayName ?? p.id} <span className="sr-muted">({p.adapterType})</span></legend>
+            {modelRows(configured, result).map((row) => (
+              <label key={row.model} className="sr-model">
+                <input type="checkbox" checked={row.position !== null} onChange={() => update(p.id, toggleModel(configured, row.model))} />
+                <span>{row.position !== null ? `${row.position + 1}. ` : ""}{row.model}</span>
+                {!row.detected && <span className="sr-muted"> (not reported by Paperclip)</span>}
+                {row.position !== null && row.position > 0 && (
+                  <button className="sr-btn" aria-label={`Move ${row.model} up`} onClick={(e) => { e.preventDefault(); update(p.id, moveUp(configured, row.model)); }}>↑</button>
+                )}
+              </label>
+            ))}
+          </fieldset>
+        );
+      })}
+    </div>
+  );
+}
+

@@ -53,7 +53,7 @@ The configuration is edited on the Smart Router page (**Settings** tab) and stor
 | `adapterType` | Paperclip adapter that runs the provider |
 | `configIncludes` | Optional marker to tell providers on the same adapter apart, matched against the agent's adapter configuration (e.g. the name of a custom Codex model provider) |
 | `adapterConfig` | Overlay applied on switch. Allowed keys: `model`, `effort`, `modelReasoningEffort`, `reasoningEffort`, `search`, `fastMode`, `engine`, `timeoutSec`, `graceSec`, `maxTurnsPerRun` |
-| `models` | Models in fallback order. The first one is used when switching to this provider. |
+| `models` | Models in fallback order. The first one is used when switching to this provider. Use **Detect models** on the Settings tab to pick from the models Paperclip reports for the adapter. That list shows what the CLI supports, not what a subscription includes. |
 | `modelFailover` | Default `true`. A quota, rate-limit or model error is charged to the reporting model, and the agent moves to the next listed model of the same CLI before moving to another CLI. Set `false` when the provider's limit always covers all models. |
 | `subscriptionProfile` | Quota scope. Providers with the same profile share exhaustion and cooldown. |
 | `priority`, `costTier`, `qualityRank` | Ordering inputs for strategies |

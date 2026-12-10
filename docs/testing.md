@@ -14,6 +14,7 @@ The 22 acceptance scenarios run with `modelFailover` off, so each subscription i
 | `tests/acceptance.test.ts` | The 22 acceptance scenarios against the routing service |
 | `tests/classify.test.ts` | Real adapter error codes (`codex_local`, `claude_local`, `gemini_local`); reset handling |
 | `tests/plugin.test.ts` | Worker with the official `@paperclipai/plugin-sdk/testing` harness: capabilities, events → recommendation, activity and audit row, board-only actions, configuration validation, agent ledger tools with cross-agent protection, handler fault isolation, automatic switch end to end against a mocked Paperclip API (PATCH body, bearer header, exact failed-run retry, no key in any output), auto mode without a key |
+| `tests/models.test.ts` | Model detection helpers: listing formats, invalid ids, ordering, providers excluded from detection, configuration still valid after edits |
 | `tests/auto.test.ts` | Model-level limits and model-then-CLI order, provider-reported versus unknown resets, home target and exact restore after a chain of failovers, proactive switching of idle agents on a shared limit, active-run protection, hourly cap, manual-edit protection, configuration validation, loopback-only API client |
 
 ## Acceptance matrix
@@ -45,7 +46,7 @@ The 22 acceptance scenarios run with `modelFailover` off, so each subscription i
 
 ## Results (2026-12-10, Windows, Node 26.13)
 
-`pnpm verify`: typecheck clean; 47 tests, 47 passed, 0 failed; build produced `dist/manifest.js`, `dist/worker.js`, `dist/ui/index.js`.
+`pnpm verify`: typecheck clean; 52 tests, 52 passed, 0 failed; build produced `dist/manifest.js`, `dist/worker.js`, `dist/ui/index.js`.
 
 ## Not covered by automated tests
 
