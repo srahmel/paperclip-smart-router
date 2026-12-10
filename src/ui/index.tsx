@@ -1,7 +1,9 @@
 import { useHostContext, useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { listSecrets, pluginSettings, savePluginSettings, adapterList, adapterModels, loginSignal, testEnvironment, configurationRevision, latestRevisionId, patchAdapter, rollback, wake } from "./api.ts";
-import { isLocalCli, trustedLoginSignal, parseAdapterList, parseLoginSignal, summarizeEnvironmentTest, type AdapterInfo, type CliTestSummary, type LoginSignal } from "../core/cli.ts";
+import { isLocalCli, parseAdapterList, parseLoginSignal, summarizeEnvironmentTest, type AdapterInfo, type CliTestSummary, type LoginSignal } from "../core/cli.ts";
+import { setField, setProviderField, toMinutes, toSeconds, toggleListItem } from "../core/form.ts";
+import { CAPABILITIES } from "../core/types.ts";
 import { hasPreference, moveItem, setAgentOverride, setDefaultChain, setTaskRules, type AgentOverride, type TaskRuleInput } from "../core/priority.ts";
 import { detectable, modelRows, moveUp, parseModelListing, toggleModel, withProviderModels } from "../core/models.ts";
 import styles from "./ui.css";
@@ -12,6 +14,8 @@ type Provider = {
   displayName: string;
   adapterType: string;
   subscriptionProfile: string;
+  authType: string;
+  sharedAdapter: boolean;
   enabled: boolean;
   paid: boolean;
   eligible: boolean;
@@ -251,8 +255,8 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
 }
 
 function Providers({ data, onChanged }: { data: Overview; onChanged: () => void }) {
-  const setEnabled = usePluginAction("set-provider-enabled");
   const reset = usePluginAction("reset-provider");
+  const cli = useCliChecks(data.providers, onChanged);
   const [error, setError] = useState<string | null>(null);
   const run = async (fn: () => Promise<unknown>) => {
     setError(null);
@@ -263,43 +267,68 @@ function Providers({ data, onChanged }: { data: Overview; onChanged: () => void 
       setError(err instanceof Error ? err.message : "Request failed");
     }
   };
+  const yesNo = (v: boolean | null) => (v === null ? "unknown" : v ? "yes" : "no");
+  const others = (cli.adapters ?? []).filter((a) => !data.providers.some((p) => p.adapterType === a.type) && !a.disabled);
+
   return (
-    <section>
-      {error && <p className="sr-error" role="alert">{error}</p>}
+    <section className="sr-settings">
+      {(error || cli.error) && <p className="sr-error" role="alert">{error ?? cli.error}</p>}
+      <div className="sr-row">
+        <p className="sr-muted">Live state of each CLI. To turn one on or off, or change its models, use the Settings tab.</p>
+        <button className="sr-btn" onClick={cli.check}>Check logins again</button>
+      </div>
       <div className="sr-table-wrap">
         <table>
           <thead>
-            <tr><th>Provider</th><th>Status</th><th>Quota</th><th>Reset / cooldown</th><th>Last success</th><th>Last failure</th><th /></tr>
+            <tr><th>CLI</th><th>Status</th><th>Login</th><th>Limit</th><th>Last failure</th><th /></tr>
           </thead>
           <tbody>
-            {data.providers.map((p) => (
-              <tr key={p.id}>
-                <td>{p.displayName}<div className="sr-muted">{p.adapterType} · {p.subscriptionProfile}{p.paid ? " · paid" : ""}</div><div className="sr-muted">{p.capabilities.join(", ")}</div></td>
-                <td><Status provider={p} /><div className="sr-muted">auth: {p.auth}</div></td>
-                <td>{label(p.quota)}</td>
-                <td>
-                  {p.resetAt ? `reset ${fmt(p.resetAt)}` : p.cooldownUntil ? "reset unknown" : "—"}
-                  {p.cooldownUntil && <div className="sr-muted">eligible after {fmt(p.cooldownUntil)}{p.cooldownSource === "configured_default" ? " (configured cooldown)" : ""}</div>}
-                </td>
-                <td>{fmt(p.lastSuccessAt)}</td>
-                <td>{p.lastFailure ? <>{label(p.lastFailure.kind)}<div className="sr-muted">{fmt(p.lastFailure.at)}</div></> : "—"}</td>
-                <td>
-                  <div className="sr-actions">
-                    <button className="sr-btn" onClick={() => run(() => setEnabled({ providerId: p.id, enabled: !p.enabled }))}>{p.enabled ? "Disable" : "Enable"}</button>
-                    {(p.auth === "expired" || !p.eligible) && p.enabled && (
-                      <button className="sr-btn" title="Use after signing in again or fixing the provider" onClick={() => run(() => reset({ providerId: p.id }))}>Mark fixed</button>
-                    )}
-                  </div>
-                </td>
-              </tr>
-            ))}
+            {data.providers.map((p) => {
+              const info = cli.adapters?.find((a) => a.type === p.adapterType);
+              const loginApplies = p.authType === "cli_subscription" && !p.sharedAdapter;
+              const signal = cli.logins[p.adapterType];
+              const test = cli.tests[p.adapterType];
+              return (
+                <tr key={p.id}>
+                  <td>
+                    <strong>{p.displayName}</strong>
+                    <div className="sr-muted">{p.adapterType}{info ? ` · ${info.modelsCount} models in Paperclip` : cli.adapters && !info && p.adapterType !== "http" ? " · not available in Paperclip" : ""}</div>
+                  </td>
+                  <td><Status provider={p} /></td>
+                  <td>
+                    {!loginApplies ? <span className="sr-muted">—</span>
+                      : !signal ? "…"
+                      : <span className={signal === "absent" ? "sr-error" : ""}>{({ present: "signed in", absent: "not signed in", unknown: "unknown" } as const)[signal]}</span>}
+                    {test === "running" && <div className="sr-muted">testing…</div>}
+                    {test && test !== "running" && ("error" in test
+                      ? <div className="sr-error">{test.error}</div>
+                      : <div className="sr-muted">test: installed {yesNo(test.installed)}, signed in {yesNo(test.signedIn)}, replied {test.replied === null ? "not tested" : yesNo(test.replied)}{test.usageLimited ? ", usage limit reached" : ""}{test.notes.map((n, i) => <div key={i}>{n}</div>)}</div>)}
+                  </td>
+                  <td className="sr-nowrap">
+                    {p.resetAt ? `until ${fmt(p.resetAt)}` : p.cooldownUntil ? `skipped until ${fmt(p.cooldownUntil)}` : p.quota === "exhausted" ? "exhausted" : "—"}
+                    {p.cooldownUntil && !p.resetAt && p.cooldownSource === "configured_default" && <div className="sr-muted">reset time unknown</div>}
+                  </td>
+                  <td>{p.lastFailure ? <>{label(p.lastFailure.kind)}<div className="sr-muted">{fmt(p.lastFailure.at)}</div></> : "—"}</td>
+                  <td>
+                    <div className="sr-actions">
+                      {loginApplies && info && !info.disabled && (
+                        <button className="sr-btn" disabled={test === "running"} title="Sends one small request to the provider" onClick={() => cli.fullTest(p.adapterType)}>Full test</button>
+                      )}
+                      {(p.auth === "expired" || p.auth === "missing" || !p.eligible) && p.enabled && (
+                        <button className="sr-btn" title="Use after signing in again or fixing the provider" onClick={() => run(() => reset({ providerId: p.id }))}>Mark fixed</button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>
-      <CliPanel providers={data.providers} onChanged={onChanged} />
       <p className="sr-muted">
-        Quota and reset times come only from what the provider CLI reported to Paperclip. The router sends no probe requests, so unknown values stay unknown.
-        Paid API fallback: {data.budget.enabled ? `enabled, $${data.budget.spentTodayUsd.toFixed(2)} of $${data.budget.dailyLimitUsd} today` : "disabled"}.
+        Limits and reset times come only from what the CLIs reported to Paperclip; the router sends no probe requests. The login check reads local state only. <strong>Full test</strong> sends one small request.
+        {others.length > 0 && <> Also available in Paperclip, not used by the router: {others.map((a) => a.type).join(", ")}.</>}
+        {" "}Paid API fallback: {data.budget.enabled ? `on, $${data.budget.spentTodayUsd.toFixed(2)} of $${data.budget.dailyLimitUsd} today` : "off"}.
       </p>
     </section>
   );
@@ -359,13 +388,63 @@ function Ledger({ entries, onChanged }: { entries: LedgerEntry[]; onChanged: () 
   );
 }
 
+const MODE_OPTIONS = [
+  { value: "observe", title: "Observe only", text: "Detect limits and show recommendations. Nothing is switched." },
+  { value: "assist", title: "Switch after confirmation", text: "Show the next CLI or model; a person clicks Switch." },
+  { value: "auto", title: "Switch automatically", text: "Move idle agents to the next model or CLI and back again. Needs the Paperclip API key below." },
+] as const;
+
+const TIMING_FIELDS = [
+  { key: "unknownResetCooldownSec", label: "Wait after a quota limit without a reset time", unit: "min" },
+  { key: "rateLimitCooldownSec", label: "Wait after a rate limit", unit: "min" },
+  { key: "unavailableCooldownSec", label: "Wait after a provider outage", unit: "min" },
+  { key: "modelUnavailableCooldownSec", label: "Wait after a model is unavailable", unit: "min" },
+  { key: "minSwitchIntervalSec", label: "Minimum time before moving an agent back", unit: "min" },
+  { key: "maxSwitchesPerAgentPerHour", label: "Maximum switches per agent per hour", unit: "count" },
+  { key: "circuitBreakerFailures", label: "Failures before a provider is paused", unit: "count" },
+  { key: "circuitBreakerWindowSec", label: "…counted within", unit: "min" },
+] as const;
+
+const BUDGET_FIELDS = [
+  { key: "dailyLimitUsd", label: "Daily limit", unit: "USD" },
+  { key: "monthlyLimitUsd", label: "Monthly limit", unit: "USD" },
+  { key: "perAgentDailyLimitUsd", label: "Per agent per day", unit: "USD" },
+  { key: "perTaskLimitUsd", label: "Per task", unit: "USD" },
+  { key: "warnPercent", label: "Warn at", unit: "%" },
+] as const;
+
+type FormConfig = {
+  mode?: string;
+  defaultRequires?: string[];
+  providers?: Array<ConfigProvider & { capabilities?: string[]; modelFailover?: boolean; paid?: boolean }>;
+  failover?: Record<string, number>;
+  paidApi?: Record<string, number | boolean>;
+};
+
+function Section({ title, description, children }: { title: string; description?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="sr-section">
+      <div className="sr-section-head">
+        <h2>{title}</h2>
+        {description && <p className="sr-muted">{description}</p>}
+      </div>
+      {children}
+    </section>
+  );
+}
+
 function Settings({ agents, onChanged }: { agents: AgentRow[]; onChanged: () => void }) {
   const config = usePluginData<unknown>("config");
   const save = usePluginAction("save-config");
   const [text, setText] = useState<string | null>(null);
+  const [savedText, setSavedText] = useState<string | null>(null);
   const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
   useEffect(() => {
-    if (config.data && text === null) setText(JSON.stringify(config.data, null, 2));
+    if (config.data && text === null) {
+      const initial = JSON.stringify(config.data, null, 2);
+      setText(initial);
+      setSavedText(initial);
+    }
   }, [config.data, text]);
   const submit = async () => {
     setMessage(null);
@@ -373,12 +452,14 @@ function Settings({ agents, onChanged }: { agents: AgentRow[]; onChanged: () => 
     try {
       parsed = JSON.parse(text ?? "");
     } catch {
-      setMessage({ error: true, text: "The configuration is not valid JSON." });
+      setMessage({ error: true, text: "The advanced JSON is not valid. Fix it or discard the changes." });
       return;
     }
     try {
       const saved = await save({ config: parsed });
-      setText(JSON.stringify(saved, null, 2));
+      const next = JSON.stringify(saved, null, 2);
+      setText(next);
+      setSavedText(next);
       setMessage({ error: false, text: "Saved." });
       config.refresh();
       onChanged();
@@ -386,22 +467,149 @@ function Settings({ agents, onChanged }: { agents: AgentRow[]; onChanged: () => 
       setMessage({ error: true, text: err instanceof Error ? err.message : "Save failed" });
     }
   };
+  const edit = (fn: (t: string) => string) => {
+    if (text === null) return;
+    try {
+      setText(fn(text));
+      setMessage(null);
+    } catch (err) {
+      setMessage({ error: true, text: err instanceof Error ? err.message : "Could not apply the change." });
+    }
+  };
+
+  let form: FormConfig | null = null;
+  try {
+    form = text ? (JSON.parse(text) as FormConfig) : null;
+  } catch {
+    form = null;
+  }
+  const dirty = text !== null && text !== savedText;
+  const providers = form?.providers ?? [];
+  const requires = form?.defaultRequires ?? [];
+
   return (
-    <section>
-      <p className="sr-muted">
-        Versioned configuration (schemaVersion 1): providers, fallback chain, per-agent policies (keyed by agent id), task rules, failover timings and the paid-API budget.
-        Set "mode" to "auto" for automatic switching (needs the Paperclip API key in the plugin settings), "assist" to confirm each switch, or "observe". Each provider lists its models in fallback order; "modelFailover": false skips model-level fallback. Provider overlays may only set model and effort-style keys; permission, sandbox, command and environment keys are rejected.
-      </p>
+    <div className="sr-settings">
+      {text !== null && !form && <p className="sr-error">The advanced JSON below is not valid, so the form is hidden. Fix it or discard the changes.</p>}
+
+      {form && (
+        <Section title="Switching mode">
+          <div className="sr-choices" role="radiogroup" aria-label="Switching mode">
+            {MODE_OPTIONS.map((m) => (
+              <label key={m.value} className={`sr-choice${form!.mode === m.value ? " sr-choice-on" : ""}`}>
+                <input type="radio" name="sr-mode" checked={form!.mode === m.value} onChange={() => edit((t) => setField(t, ["mode"], m.value))} />
+                <span><strong>{m.title}</strong><span className="sr-muted">{m.text}</span></span>
+              </label>
+            ))}
+          </div>
+        </Section>
+      )}
+
       <ApiKeySettings />
-      {text !== null && <PriorityEditor text={text} onChange={setText} agents={agents} />}
-      {text !== null && <ModelDetector text={text} onChange={setText} />}
-      <textarea aria-label="Smart Router configuration" value={text ?? ""} onChange={(e) => setText(e.target.value)} spellCheck={false} />
-      <div className="sr-actions">
-        <button className="sr-btn sr-btn-primary" onClick={submit} disabled={text === null}>Save configuration</button>
-        <button className="sr-btn" onClick={() => setText(config.data ? JSON.stringify(config.data, null, 2) : null)}>Discard changes</button>
+
+      {text !== null && form && <PriorityEditor text={text} onChange={setText} agents={agents} />}
+
+      {form && (
+        <Section title="CLIs" description="Which CLIs the router may use, and what each one can do. A fallback must offer every capability ticked under “Every fallback needs”.">
+          <div className="sr-field">
+            <span className="sr-label">Every fallback needs</span>
+            <div className="sr-chips">
+              {CAPABILITIES.map((c) => (
+                <label key={c} className="sr-chip">
+                  <input type="checkbox" checked={requires.includes(c)} onChange={(e) => edit((t) => setField(t, ["defaultRequires"], toggleListItem(requires, c, e.target.checked)))} />
+                  {label(c)}
+                </label>
+              ))}
+            </div>
+          </div>
+          <div className="sr-list">
+            {providers.map((p) => (
+              <div key={p.id} className="sr-list-row">
+                <div className="sr-list-main">
+                  <strong>{p.displayName ?? p.id}</strong>
+                  <span className="sr-muted">{p.adapterType}{p.paid ? " · paid" : ""}</span>
+                </div>
+                <div className="sr-list-controls">
+                  <label className="sr-switch"><input type="checkbox" checked={p.enabled !== false} onChange={(e) => edit((t) => setProviderField(t, p.id, "enabled", e.target.checked))} /> Enabled</label>
+                  {!p.paid && <label className="sr-switch"><input type="checkbox" checked={p.modelFailover !== false} onChange={(e) => edit((t) => setProviderField(t, p.id, "modelFailover", e.target.checked))} /> Try its other models first</label>}
+                </div>
+                <div className="sr-chips">
+                  {CAPABILITIES.map((c) => (
+                    <label key={c} className="sr-chip">
+                      <input type="checkbox" checked={(p.capabilities ?? []).includes(c)} onChange={(e) => edit((t) => setProviderField(t, p.id, "capabilities", toggleListItem(p.capabilities ?? [], c, e.target.checked)))} />
+                      {label(c)}
+                    </label>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </Section>
+      )}
+
+      {text !== null && form && <ModelDetector text={text} onChange={setText} />}
+
+      {form && (
+        <Section title="Timing and limits" description="How long a limited CLI or model is skipped, and how often an agent may be moved.">
+          <div className="sr-grid">
+            {TIMING_FIELDS.map((f) => {
+              const raw = form!.failover?.[f.key];
+              const shown = f.unit === "min" ? toMinutes(raw) : (raw ?? 0);
+              return (
+                <label key={f.key} className="sr-field">
+                  <span className="sr-label">{f.label}</span>
+                  <span className="sr-input-unit">
+                    <input type="number" min={0} step={f.unit === "min" ? 1 : 1} value={shown} onChange={(e) => {
+                      const n = Number(e.target.value);
+                      if (!Number.isFinite(n)) return;
+                      edit((t) => setField(t, ["failover", f.key], f.unit === "min" ? toSeconds(n) : Math.max(0, Math.round(n))));
+                    }} />
+                    <span className="sr-muted">{f.unit === "min" ? "minutes" : ""}</span>
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </Section>
+      )}
+
+      {form && (
+        <Section title="Paid API fallback" description="Off by default. When on, paid API use stops at these limits.">
+          <label className="sr-switch"><input type="checkbox" checked={form.paidApi?.enabled === true} onChange={(e) => edit((t) => setField(t, ["paidApi", "enabled"], e.target.checked))} /> Allow paid API fallback</label>
+          {form.paidApi?.enabled === true && (
+            <div className="sr-grid">
+              {BUDGET_FIELDS.map((f) => (
+                <label key={f.key} className="sr-field">
+                  <span className="sr-label">{f.label}</span>
+                  <span className="sr-input-unit">
+                    <input type="number" min={0} step="any" value={Number(form!.paidApi?.[f.key] ?? 0)} onChange={(e) => {
+                      const n = Number(e.target.value);
+                      if (Number.isFinite(n)) edit((t) => setField(t, ["paidApi", f.key], Math.max(0, n)));
+                    }} />
+                    <span className="sr-muted">{f.unit}</span>
+                  </span>
+                </label>
+              ))}
+            </div>
+          )}
+        </Section>
+      )}
+
+      <details className="sr-section sr-advanced">
+        <summary><h2>Advanced: edit as JSON</h2></summary>
+        <p className="sr-muted">
+          The full configuration, including fields the form does not show. Provider overlays may only set model and effort-style keys; permission, sandbox, command and environment keys are rejected.
+        </p>
+        <textarea aria-label="Smart Router configuration" value={text ?? ""} onChange={(e) => setText(e.target.value)} spellCheck={false} />
+      </details>
+
+      <div className="sr-savebar">
+        <span className={message?.error ? "sr-error" : "sr-muted"} role="status">{message?.text ?? (dirty ? "Unsaved changes" : "All changes saved")}</span>
+        <div className="sr-actions">
+          <button className="sr-btn" disabled={!dirty} onClick={() => { setText(savedText); setMessage(null); }}>Discard changes</button>
+          <button className="sr-btn sr-btn-primary" onClick={submit} disabled={!dirty}>Save configuration</button>
+        </div>
       </div>
-      {message && <p className={message.error ? "sr-error" : "sr-muted"} role="status">{message.text}</p>}
-    </section>
+    </div>
   );
 }
 
@@ -458,8 +666,7 @@ function ModelDetector({ text, onChange }: { text: string; onChange: (text: stri
         <button className="sr-btn" onClick={detect} disabled={busy || Boolean(parseError) || !companyId}>{busy ? "Detecting…" : "Detect models"}</button>
       </div>
       <p className="sr-muted">
-        Paperclip reports the models each CLI supports, not which ones your subscription includes or how much quota is left.
-        Tick the models the router may use; the order is the fallback order. Click <strong>Save configuration</strong> to apply.
+        Tick the models the router may use, in fallback order. Paperclip lists what each CLI supports, not what your subscription includes.
       </p>
       {parseError && <p className="sr-error">{parseError}</p>}
       {error && <p className="sr-error" role="alert">{error}</p>}
@@ -497,7 +704,7 @@ function ModelDetector({ text, onChange }: { text: string; onChange: (text: stri
  * on-demand full test. The login check reads local state only; the full test
  * sends one small request and therefore runs only on click.
  */
-function CliPanel({ providers, onChanged }: { providers: Provider[]; onChanged: () => void }) {
+function useCliChecks(providers: Provider[], onChanged: () => void) {
   const { companyId } = useHostContext();
   const recordLogin = usePluginAction("record-cli-login");
   const [adapters, setAdapters] = useState<AdapterInfo[] | null>(null);
@@ -516,7 +723,7 @@ function CliPanel({ providers, onChanged }: { providers: Provider[]; onChanged: 
       for (const type of routerTypes) next[type] = parseLoginSignal(await loginSignal(companyId, type).catch(() => null));
       setLogins(next);
       // Feed the results to the router so a CLI without a login is not chosen as a fallback.
-      for (const type of routerTypes) await recordLogin({ adapterType: type, signal: trustedLoginSignal(type, next[type]) });
+      for (const type of routerTypes) await recordLogin({ adapterType: type, signal: next[type] });
       onChanged();
     } catch (err) {
       setError(`Check incomplete: ${err instanceof Error ? err.message : "request failed"}`);
@@ -545,59 +752,7 @@ function CliPanel({ providers, onChanged }: { providers: Provider[]; onChanged: 
     }
   }
 
-  const yesNo = (v: boolean | null) => (v === null ? "unknown" : v ? "yes" : "no");
-  const loginText = { present: "signed in", absent: "not signed in", unknown: "unknown" } as const;
-  const others = (adapters ?? []).filter((a) => !routerTypes.includes(a.type) && !a.disabled);
-
-  return (
-    <div className="sr-card">
-      <div className="sr-actions">
-        <strong>CLIs on this Paperclip</strong>
-        <button className="sr-btn" onClick={check}>Check again</button>
-      </div>
-      {error && <p className="sr-error" role="alert">{error}</p>}
-      <div className="sr-table-wrap">
-        <table>
-          <thead>
-            <tr><th>CLI</th><th>In Paperclip</th><th>Login</th><th>Full test</th><th /></tr>
-          </thead>
-          <tbody>
-            {routerTypes.map((type) => {
-              const info = adapters?.find((a) => a.type === type);
-              const test = tests[type];
-              return (
-                <tr key={type}>
-                  <td>{type}<div className="sr-muted">{providers.filter((p) => p.adapterType === type).map((p) => p.displayName).join(", ")}</div></td>
-                  <td>{!adapters ? "…" : !info ? "not available" : info.disabled ? "disabled" : `available · ${info.modelsCount} models`}</td>
-                  <td>{!logins[type] ? "…" : trustedLoginSignal(type, logins[type]) === logins[type]
-                    ? <span className={logins[type] === "absent" ? "sr-pill sr-bad" : ""}>{loginText[logins[type]]}</span>
-                    : <span className="sr-muted">no login stored in Paperclip; CLI login on this host not checked (use Full test)</span>}</td>
-                  <td>
-                    {test === "running" ? "running…" : !test ? <span className="sr-muted">not run</span> : "error" in test ? <span className="sr-error">{test.error}</span> : (
-                      <>
-                        installed: {yesNo(test.installed)} · signed in: {yesNo(test.signedIn)} · replied: {yesNo(test.replied)}{test.usageLimited ? " · usage limit reached" : ""}
-                        {test.notes.map((n, i) => <div key={i} className="sr-muted">{n}</div>)}
-                      </>
-                    )}
-                  </td>
-                  <td><button className="sr-btn" disabled={test === "running" || !info || info.disabled} onClick={() => fullTest(type)}>Full test</button></td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-      <p className="sr-muted">
-        The login check reads Paperclip's local login state and sends nothing to a provider ("unknown" means Paperclip has no quick check for that CLI).
-        A CLI without a login is not used as a fallback until a login is found again or a run succeeds on it. <strong>Full test</strong> sends one small request.
-      </p>
-      {others.length > 0 && (
-        <p className="sr-muted">
-          Also supported by Paperclip, not used by the router: {others.map((a) => a.type).join(", ")}. Add one as a provider in Settings to use it as a fallback.
-        </p>
-      )}
-    </div>
-  );
+  return { adapters, logins, tests, error, check, fullTest };
 }
 
 type PriorityConfig = {
@@ -688,7 +843,7 @@ function PriorityEditor({ text, onChange, agents }: { text: string; onChange: (t
   return (
     <div className="sr-card">
       <strong>Priorities</strong>
-      <p className="sr-muted">Drag or use the arrows to set the order; untick to leave a CLI out. Changes go into the configuration below. Click <strong>Save configuration</strong> to apply.</p>
+      <p className="sr-muted">Drag or use the arrows to set the order. Untick a CLI to leave it out.</p>
       {error && <p className="sr-error" role="alert">{error}</p>}
 
       <h4 className="sr-h">CLI order for all agents</h4>
@@ -799,28 +954,31 @@ function ApiKeySettings() {
 
   const changed = saved !== null && (saved.secretId !== secretId || saved.apiBase !== apiBase.trim());
   return (
-    <div className="sr-card">
-      <strong>Paperclip API key for automatic switching</strong>
-      <p className="sr-muted">
-        Required for "auto" mode. Choose the secret that holds a <strong>Paperclip board API key</strong>, not a provider key such as OpenAI or Anthropic.
-        Create one with <code>node scripts/enable-auto-switch.mjs</code> (Windows: <code>scripts/enable-auto-switch.ps1</code>); it stores the key and selects it here.
-      </p>
-      <div className="sr-actions">
-        <label>Secret{" "}
+    <Section title="Paperclip API key" description="Needed only for automatic switching.">
+      <div className="sr-grid">
+        <label className="sr-field">
+          <span className="sr-label">Secret with the key</span>
           <select value={secretId} onChange={(e) => setSecretId(e.target.value)} disabled={!secrets}>
-            <option value="">— none (switching stays manual) —</option>
+            <option value="">None (switching stays manual)</option>
             {(secrets ?? []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
             {secretId && secrets && !secrets.some((s) => s.id === secretId) && <option value={secretId}>Unknown or deleted secret</option>}
           </select>
         </label>
-        <label>API address{" "}
-          <input value={apiBase} onChange={(e) => setApiBase(e.target.value)} aria-label="Paperclip API address" spellCheck={false} />
+        <label className="sr-field">
+          <span className="sr-label">Paperclip API address</span>
+          <input value={apiBase} onChange={(e) => setApiBase(e.target.value)} spellCheck={false} />
         </label>
-        <button className="sr-btn sr-btn-primary" onClick={save} disabled={!changed}>Save key settings</button>
       </div>
-      <p className="sr-muted">The API address is this Paperclip on the same machine (normally http://127.0.0.1:3100), even when you open Paperclip through another address.</p>
+      <div className="sr-row">
+        <details className="sr-help">
+          <summary>Which key is needed?</summary>
+          <p className="sr-muted">A <strong>Paperclip board API key</strong>, not a provider key such as OpenAI or Anthropic. Create one with <code>node scripts/enable-auto-switch.mjs</code> (Windows: <code>scripts/enable-auto-switch.ps1</code>); it stores the key as a secret and selects it here.</p>
+          <p className="sr-muted">The address is this Paperclip on the same machine, normally <code>http://127.0.0.1:3100</code>, even when you open Paperclip through another address.</p>
+        </details>
+        <button className="sr-btn sr-btn-primary" onClick={save} disabled={!changed}>Save key</button>
+      </div>
       {message && <p className={message.error ? "sr-error" : "sr-muted"} role="status">{message.text}</p>}
-    </div>
+    </Section>
   );
 }
 

@@ -105,11 +105,14 @@ Disabling a provider only removes it from fallback selection. Agents that alread
 
 ## Check which CLIs are available
 
-Open the **Providers** tab. **CLIs on this Paperclip** lists each CLI the router uses with:
+Open the **Providers** tab. One table shows each CLI's live state:
 
-- **In Paperclip**: whether Paperclip supports and has enabled the agent type, and how many models it reports.
-- **Login**: Paperclip's quick login check. It reads local state only. For Codex it reads the CLI login on this host; a missing login there stops the router from choosing Codex as a fallback. For Claude, Paperclip checks only a login stored in Paperclip, so a missing one does not block Claude.
-- **Full test**: Paperclip's environment test. It checks the command, the login and sends one small request, so it runs only after you confirm. A failed login there also blocks the CLI as a fallback.
+- **Status** and **Limit**: what the router learned from Paperclip's runs, including cooldowns and reset times.
+- **Login**: Paperclip's quick login check. It reads local state only and describes the login that Paperclip agents use. A missing login stops the router from choosing that CLI as a fallback until a login is found again or a run succeeds on it.
+- **Full test**: Paperclip's environment test. It checks the command and the login and sends one small request, so it runs only after you confirm. A failed login there also blocks the CLI. When Paperclip skips the request (for example because the CLI version cannot use the configured model), the reason is shown.
+
+> [!NOTE]
+> Paperclip runs agent CLIs in an isolated environment with their own configuration. A CLI login in your personal profile (for example `claude` signed in under your user account, or this desktop app's login) does **not** sign in Paperclip's agents. Sign Claude in for Paperclip with **Login to Claude Code** on a Claude Code agent's page, then run **Full test** again.
 
 To install another CLI such as Gemini, install and sign in to it on the Paperclip host, then run **Full test** and enable its provider in Settings.
 

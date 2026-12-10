@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0 – 2026-12-11
+
+- **Settings tab is now a form**: switching mode, Paperclip API key, priorities, CLIs (on/off, capabilities, what every fallback needs), models, timing and limits, paid API budget. One save bar for everything; the full JSON is under a collapsed **Advanced** section.
+- Tidier API key section: labelled fields, details folded into "Which key is needed?".
+- **Providers tab** shows one table: status, login, limit, last failure, **Full test** and **Mark fixed** per CLI. The separate CLI table and the enable/disable buttons are gone; switching a CLI on or off is a setting.
+- Fixed: Paperclip's "no login" signal for Claude is now trusted. It describes the login Paperclip agents use, which is separate from a login in the user's own profile. 0.3.0 wrongly ignored it.
+- Fixed: the Full test summary shows why Paperclip skipped the test request, and a missing API key alone no longer counts as "not signed in".
+
 ## 0.6.0 – 2026-12-11
 
 - **Linux and macOS support for the setup**: new cross-platform `scripts/enable-auto-switch.mjs` (Node.js). `enable-auto-switch.ps1` is now a thin Windows wrapper around it. Verified on Linux: install, typecheck, tests and build.

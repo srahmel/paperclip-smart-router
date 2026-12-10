@@ -371,6 +371,8 @@ export class RouterService {
         adapterType: p.adapterType,
         models: p.models,
         subscriptionProfile: p.subscriptionProfile,
+        /** Shares its adapter with another provider (e.g. a local model behind the Codex CLI). */
+        sharedAdapter: Boolean(p.configIncludes),
         priority: p.priority,
         enabled: p.enabled,
         paid: p.paid,

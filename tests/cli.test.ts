@@ -1,7 +1,7 @@
 /** CLI detection: parsing Paperclip's adapter checks and login-based blocking. */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { isLocalCli, parseAdapterList, parseLoginSignal, summarizeEnvironmentTest, trustedLoginSignal } from "../src/core/cli.ts";
+import { isLocalCli, parseAdapterList, parseLoginSignal, summarizeEnvironmentTest } from "../src/core/cli.ts";
 import { makeService } from "./helpers.ts";
 
 describe("CLI detection", () => {
@@ -12,12 +12,22 @@ describe("CLI detection", () => {
     assert.equal(isLocalCli("http"), false);
   });
 
-  it("trusts a missing login only where Paperclip checks the host CLI", () => {
+  it("parses the quick login signal", () => {
     assert.equal(parseLoginSignal({ status: "absent" }), "absent");
+    assert.equal(parseLoginSignal({ status: "present" }), "present");
     assert.equal(parseLoginSignal({ status: "weird" }), "unknown");
-    assert.equal(trustedLoginSignal("codex_local", "absent"), "absent");
-    assert.equal(trustedLoginSignal("claude_local", "absent"), "unknown");
-    assert.equal(trustedLoginSignal("claude_local", "present"), "present");
+    assert.equal(parseLoginSignal(null), "unknown");
+  });
+
+  it("shows why a test request was skipped and ignores a missing API key alone", () => {
+    const skipped = summarizeEnvironmentTest({ checks: [
+      { code: "codex_command_resolvable", level: "info" },
+      { code: "codex_openai_api_key_missing", level: "warn", message: "No OPENAI_API_KEY" },
+      { code: "codex_hello_probe_skipped_cli_version", level: "info", message: "Skipped hello probe because the installed Codex CLI cannot use the configured model." },
+    ] });
+    assert.equal(skipped.signedIn, null);
+    assert.equal(skipped.replied, null);
+    assert.ok(skipped.notes.some((n) => /Skipped hello probe/.test(n)));
   });
 
   it("summarizes the full environment test", () => {

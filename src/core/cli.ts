@@ -29,17 +29,13 @@ export function parseAdapterList(raw: unknown): AdapterInfo[] {
 
 export const isLocalCli = (type: string) => !NON_CLI.has(type);
 
-/**
- * Adapters whose quick login check reads the host's own CLI login. For others
- * (claude_local checks only a login stored in Paperclip) "absent" does not
- * mean the CLI is signed out, so it must not block the provider.
+/*
+ * Paperclip's quick login signal describes the login Paperclip agents use.
+ * For Claude that is the login stored in Paperclip, not the one in the host
+ * user's profile: Paperclip runs agents (and its own environment test) with a
+ * managed Claude configuration, so a host-only login does not help them.
+ * "absent" therefore blocks the provider for every adapter.
  */
-const HOST_LOGIN_CHECK = new Set(["codex_local"]);
-
-/** The quick signal as the router should use it: only a host-level "absent" is trusted. */
-export function trustedLoginSignal(adapterType: string, signal: LoginSignal): LoginSignal {
-  return signal === "absent" && !HOST_LOGIN_CHECK.has(adapterType) ? "unknown" : signal;
-}
 
 export function parseLoginSignal(raw: unknown): LoginSignal {
   const status = raw && typeof raw === "object" ? (raw as { status?: unknown }).status : null;
@@ -71,13 +67,15 @@ export function summarizeEnvironmentTest(raw: unknown): CliTestSummary {
     signedIn: null,
     usageLimited: has("_usage_limited") || has("_quota_exhausted"),
     replied: has("_hello_probe_passed") ? true : has("_hello_probe_failed") || has("_hello_probe_timed_out") ? false : null,
+    // Warnings, errors, and the reason when Paperclip skipped the test request.
     notes: checks
-      .filter((c) => c.level === "warn" || c.level === "error")
+      .filter((c) => c.level === "warn" || c.level === "error" || (typeof c.code === "string" && c.code.includes("_skipped")))
       .map((c) => String(c.message ?? c.code ?? "").slice(0, 200))
       .filter(Boolean)
       .slice(0, 6),
   };
-  if (has("_hello_probe_auth_required") || has("_api_key_missing")) summary.signedIn = false;
+  // An API key check alone says nothing: the CLI may use a subscription login instead.
+  if (has("_hello_probe_auth_required")) summary.signedIn = false;
   if (has("_hello_probe_passed") || summary.usageLimited || has("_native_auth_present") || has("_oauth_token_configured")) summary.signedIn = true;
   return summary;
 }
