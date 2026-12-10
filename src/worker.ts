@@ -1,0 +1,350 @@
+import { definePlugin, runWorker, type PluginContext, type PluginEvent } from "@paperclipai/plugin-sdk";
+import { ConfigError } from "./core/config.ts";
+import { LedgerError } from "./core/ledger.ts";
+import { redactText } from "./core/redact.ts";
+import { RouterService, type AgentSnapshot } from "./core/service.ts";
+import type { DocumentStore } from "./core/store.ts";
+import { PlanError } from "./core/switch-plan.ts";
+import type { RoutingEvent } from "./core/types.ts";
+import manifest, { JOB_MAINTENANCE, TOOL_BEGIN, TOOL_CHECK, TOOL_COMPLETE } from "./manifest.ts";
+
+type RunPayload = {
+  runId?: string;
+  agentId?: string;
+  status?: string;
+  error?: string | null;
+  errorCode?: string | null;
+  issueId?: string | null;
+};
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+/** Plugin state (PostgreSQL) as the router's document store. */
+function stateStore(ctx: PluginContext): DocumentStore {
+  const key = (stateKey: string) => ({ scopeKind: "instance" as const, namespace: "smart-router", stateKey });
+  return {
+    get: (k) => ctx.state.get(key(k)),
+    set: (k, v) => ctx.state.set(key(k), v),
+  };
+}
+
+function toSnapshot(agent: unknown): AgentSnapshot | null {
+  if (!agent || typeof agent !== "object") return null;
+  const a = agent as Record<string, unknown>;
+  if (typeof a.id !== "string" || typeof a.companyId !== "string" || typeof a.adapterType !== "string") return null;
+  return {
+    id: a.id,
+    companyId: a.companyId,
+    name: typeof a.name === "string" ? a.name : undefined,
+    adapterType: a.adapterType,
+    adapterConfig: a.adapterConfig,
+    status: typeof a.status === "string" ? a.status : undefined,
+  };
+}
+
+function requireUser(actor: { type?: string; userId?: string | null } | null | undefined): string {
+  if (!actor || actor.type !== "user" || !actor.userId) throw new Error("Board user access required.");
+  return actor.userId;
+}
+
+function str(params: Record<string, unknown>, key: string, re?: RegExp): string {
+  const v = params[key];
+  if (typeof v !== "string" || !v || (re && !re.test(v))) throw new Error(`Invalid ${key}.`);
+  return v;
+}
+
+/** Errors returned to the UI are redacted and never include stack traces. */
+function publicError(err: unknown): Error {
+  if (err instanceof ConfigError || err instanceof PlanError || err instanceof LedgerError) return new Error(err.message);
+  return new Error(redactText(err instanceof Error ? err.message : "Request failed", 300));
+}
+
+const plugin = definePlugin({
+  async setup(ctx) {
+    const service = new RouterService({
+      store: stateStore(ctx),
+      onEvent: async (event: RoutingEvent) => {
+        await ctx.db.execute(
+          `INSERT INTO ${ctx.db.namespace}.routing_events (id, occurred_at, type, company_id, agent_id, provider_id, run_id, summary, detail) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+          [event.id, event.at, event.type, event.companyId, event.agentId, event.providerId, event.runId, event.summary, JSON.stringify(event.detail)],
+        );
+      },
+      log: (level, message, meta) => ctx.logger[level](message, meta),
+    });
+
+    const getAgent = async (agentId: string, companyId: string) => {
+      try {
+        return toSnapshot(await ctx.agents.get(agentId, companyId));
+      } catch (err) {
+        ctx.logger.warn("agent lookup failed", { agentId, error: redactText(String(err), 200) });
+        return null;
+      }
+    };
+
+    /** Reads the provider facts Paperclip recorded on the run (reset times, typed failure). */
+    const runDetails = async (runId: string, companyId: string) => {
+      try {
+        const rows = await ctx.db.query<{
+          error_code: string | null;
+          error_family: string | null;
+          retry_not_before: string | null;
+          provider_failure: { category?: string; retryAt?: string; message?: string } | null;
+        }>(
+          `SELECT error_code, result_json ->> 'errorFamily' AS error_family, result_json ->> 'retryNotBefore' AS retry_not_before, result_json -> 'providerFailure' AS provider_failure FROM public.heartbeat_runs WHERE id = $1 AND company_id = $2`,
+          [runId, companyId],
+        );
+        return rows[0] ?? null;
+      } catch (err) {
+        // Event payload alone is still enough to classify most failures.
+        ctx.logger.warn("run details unavailable", { runId, error: redactText(String(err), 200) });
+        return null;
+      }
+    };
+
+    /** Event handlers never throw: the router must not disturb Paperclip. */
+    const guarded = (name: string, fn: (event: PluginEvent<RunPayload>) => Promise<void>) => async (event: PluginEvent) => {
+      try {
+        await fn(event as PluginEvent<RunPayload>);
+      } catch (err) {
+        ctx.logger.error(`smart router ${name} handler failed`, { error: redactText(err instanceof Error ? err.message : String(err), 300) });
+      }
+    };
+
+    ctx.events.on("agent.run.started", guarded("run.started", async (event) => {
+      const p = event.payload;
+      if (!p.runId || !p.agentId) return;
+      await service.recordRunStarted({ companyId: event.companyId, agentId: p.agentId, runId: p.runId }, await getAgent(p.agentId, event.companyId));
+    }));
+
+    ctx.events.on("agent.run.finished", guarded("run.finished", async (event) => {
+      const p = event.payload;
+      if (!p.runId || !p.agentId) return;
+      await service.recordRunSucceeded({ companyId: event.companyId, agentId: p.agentId, runId: p.runId }, await getAgent(p.agentId, event.companyId));
+    }));
+
+    ctx.events.on("agent.run.cancelled", guarded("run.cancelled", async (event) => {
+      const p = event.payload;
+      if (!p.runId || !p.agentId) return;
+      if (p.errorCode === "provider_limit_wait") {
+        // Paperclip deferred the run until a reported reset: mirror that reset.
+        const details = await runDetails(p.runId, event.companyId);
+        await service.recordRunFailed(
+          { companyId: event.companyId, agentId: p.agentId, runId: p.runId, issueId: p.issueId ?? null, status: "cancelled", errorCode: p.errorCode, error: p.error ?? null, retryNotBefore: details?.retry_not_before ?? null },
+          await getAgent(p.agentId, event.companyId),
+        );
+        return;
+      }
+      await service.recordRunEnded({ companyId: event.companyId, agentId: p.agentId, runId: p.runId });
+    }));
+
+    ctx.events.on("agent.run.failed", guarded("run.failed", async (event) => {
+      const p = event.payload;
+      if (!p.runId || !p.agentId) return;
+      const [agent, details] = await Promise.all([getAgent(p.agentId, event.companyId), runDetails(p.runId, event.companyId)]);
+      let task: { title?: string | null } | undefined;
+      if (p.issueId) {
+        const issue = await ctx.issues.get(p.issueId, event.companyId).catch(() => null);
+        task = issue ? { title: issue.title } : undefined;
+      }
+      const result = await service.recordRunFailed(
+        {
+          companyId: event.companyId,
+          agentId: p.agentId,
+          runId: p.runId,
+          issueId: p.issueId ?? null,
+          status: p.status ?? "failed",
+          errorCode: details?.error_code ?? p.errorCode ?? null,
+          error: p.error ?? null,
+          errorFamily: details?.error_family ?? null,
+          retryNotBefore: details?.retry_not_before ?? null,
+          providerFailure: details?.provider_failure ?? null,
+        },
+        agent,
+        task,
+      );
+      if (result.classification.failoverEligible && result.provider) {
+        const target = result.decision?.selected;
+        await ctx.activity.log({
+          companyId: event.companyId,
+          entityType: "agent",
+          entityId: p.agentId,
+          message: target
+            ? `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. Recommended fallback: ${target}. Confirm the switch on the Smart Router page.`
+            : `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. No eligible fallback; Paperclip waits for the reset.`,
+          metadata: { runId: p.runId, kind: result.classification.kind, resetAt: result.classification.resetAt, recommended: target ?? null },
+        });
+      }
+      for (const entry of result.reconcile) {
+        if (!entry.issueId) continue;
+        await pauseForReconciliation(entry.issueId, entry.companyId, entry.summary, entry.key);
+      }
+    }));
+
+    const pauseForReconciliation = async (issueId: string, companyId: string, summary: string, key: string) => {
+      try {
+        await ctx.issues.createComment(
+          issueId,
+          `Smart Router: the external action "${summary}" (key \`${key}\`) started in an interrupted run and its result could not be verified. The task is blocked for reconciliation. Check the target system, then resolve the action on the Smart Router page (completed or safe to retry) and unblock the task.`,
+          companyId,
+        );
+        await ctx.issues.update(issueId, { status: "blocked" }, companyId);
+      } catch (err) {
+        ctx.logger.error("could not pause task for reconciliation", { issueId, error: redactText(String(err), 200) });
+      }
+    };
+
+    ctx.jobs.register(JOB_MAINTENANCE, async () => {
+      await service.tick();
+    });
+
+    // ------------------------------------------------------------- UI data
+
+    ctx.data.register("overview", async (params) => {
+      const companyId = str(params, "companyId", UUID);
+      const agents = (await ctx.agents.list({ companyId, limit: 500 })).map(toSnapshot).filter((a): a is AgentSnapshot => a !== null);
+      return service.overview(companyId, agents.filter((a) => a.status !== "terminated"));
+    });
+    ctx.data.register("events", async (params) => {
+      const companyId = str(params, "companyId", UUID);
+      return service.events({ companyId, limit: 100 });
+    });
+    ctx.data.register("config", async () => service.config());
+    ctx.data.register("ledger", async (params) => {
+      const companyId = str(params, "companyId", UUID);
+      return service.ledgerEntries(companyId);
+    });
+
+    // ------------------------------------------------------------- actions
+
+    const action = (key: string, fn: Parameters<typeof ctx.actions.register>[1]) =>
+      ctx.actions.register(key, async (params, context) => {
+        try {
+          return await fn(params, context);
+        } catch (err) {
+          throw publicError(err);
+        }
+      });
+
+    action("save-config", async (params, { actor }) => service.saveConfig(params.config, requireUser(actor)));
+    action("set-provider-enabled", async (params, { actor }) =>
+      service.setProviderEnabled(str(params, "providerId", PROVIDER_ID), params.enabled === true, requireUser(actor)));
+    action("reset-provider", async (params, { actor }) => {
+      await service.resetProviderState(str(params, "providerId", PROVIDER_ID), requireUser(actor));
+      return { ok: true };
+    });
+    action("plan-switch", async (params, { actor, companyId }) => {
+      requireUser(actor);
+      if (!companyId) throw new Error("Company scope required.");
+      const agent = await getAgent(str(params, "agentId", UUID), companyId);
+      if (!agent) throw new Error("Agent not found.");
+      const kind = params.kind === "restore" ? "restore" : "failover";
+      const target = params.targetProviderId === undefined ? undefined : str(params, "targetProviderId", PROVIDER_ID);
+      const plan = await service.planSwitch({ agent, targetProviderId: target, kind });
+      return { ...plan, restoreRevisionId: kind === "restore" ? await service.restoreRevision(agent.id) : null };
+    });
+    action("record-switch", async (params, { actor, companyId }) => {
+      const userId = requireUser(actor);
+      if (!companyId) throw new Error("Company scope required.");
+      const agent = await getAgent(str(params, "agentId", UUID), companyId);
+      if (!agent) throw new Error("Agent not found.");
+      const restoreRevisionId = typeof params.restoreRevisionId === "string" && UUID.test(params.restoreRevisionId) ? params.restoreRevisionId : null;
+      const record = await service.recordSwitch({
+        companyId,
+        agent,
+        fromProviderId: typeof params.fromProviderId === "string" ? params.fromProviderId : null,
+        toProviderId: str(params, "toProviderId", PROVIDER_ID),
+        kind: params.kind === "restore" ? "restore" : "failover",
+        restoreRevisionId,
+        actorUserId: userId,
+        reason: typeof params.reason === "string" ? params.reason : "",
+      });
+      await ctx.activity.log({
+        companyId,
+        entityType: "agent",
+        entityId: agent.id,
+        message: `Smart Router: provider ${record.kind === "restore" ? "restored" : "switched"} from ${record.fromProviderId ?? "unknown"} to ${record.toProviderId} by a board user.`,
+        metadata: { ...record },
+      });
+      return record;
+    });
+    action("ledger-resolve", async (params, { actor, companyId }) => {
+      const userId = requireUser(actor);
+      if (!companyId) throw new Error("Company scope required.");
+      const decision = params.decision === "done" ? "done" : params.decision === "retry" ? "retry" : null;
+      if (!decision) throw new Error("Invalid decision.");
+      return service.ledgerResolve(str(params, "scopeKey"), decision, companyId, userId);
+    });
+
+    // ------------------------------------------------------- agent tools
+
+    /** The issue must belong to the calling agent's company and be assigned to it. */
+    const assertIssue = async (issueIdValue: unknown, runCtx: { companyId: string; agentId: string }) => {
+      if (typeof issueIdValue !== "string" || !UUID.test(issueIdValue)) throw new LedgerError("issueId must be a task UUID");
+      const issue = await ctx.issues.get(issueIdValue, runCtx.companyId);
+      if (!issue) throw new LedgerError("task not found");
+      if (issue.assigneeAgentId && issue.assigneeAgentId !== runCtx.agentId) throw new LedgerError("task is assigned to another agent");
+      return issueIdValue;
+    };
+    const tool = (name: string, fn: (params: Record<string, unknown>, runCtx: { agentId: string; runId: string; companyId: string }) => Promise<unknown>) => {
+      const declaration = manifest.tools?.find((t) => t.name === name);
+      if (!declaration) throw new Error(`tool ${name} is not declared in the manifest`);
+      ctx.tools.register(name, declaration, async (params, runCtx) => {
+        try {
+          const data = await fn((params ?? {}) as Record<string, unknown>, runCtx);
+          return { content: JSON.stringify(data), data };
+        } catch (err) {
+          return { error: publicError(err).message };
+        }
+      });
+    };
+
+    tool(TOOL_BEGIN, async (params, runCtx) => {
+      const issueIdValue = await assertIssue(params.issueId, runCtx);
+      const result = await service.ledgerBegin({
+        companyId: runCtx.companyId,
+        issueId: issueIdValue,
+        agentId: runCtx.agentId,
+        runId: runCtx.runId,
+        key: String(params.key ?? ""),
+        kind: String(params.kind ?? ""),
+        summary: String(params.summary ?? ""),
+      });
+      if (result.decision === "reconcile_required") await pauseForReconciliation(issueIdValue, runCtx.companyId, result.entry.summary, result.entry.key);
+      const guidance = {
+        proceed: "Proceed with the action, then call action_ledger_complete.",
+        already_completed: "This action already succeeded. Do not repeat it.",
+        reconcile_required: "An earlier attempt has an unverified result. Do not repeat the action; the task is blocked for a person to reconcile.",
+      }[result.decision];
+      return { decision: result.decision, guidance, status: result.entry.status, reference: result.entry.reference };
+    });
+    tool(TOOL_COMPLETE, async (params, runCtx) => {
+      const issueIdValue = await assertIssue(params.issueId, runCtx);
+      const outcome = params.outcome === "succeeded" || params.outcome === "failed" ? params.outcome : "unknown";
+      const entry = await service.ledgerComplete({
+        companyId: runCtx.companyId,
+        issueId: issueIdValue,
+        key: String(params.key ?? ""),
+        runId: runCtx.runId,
+        outcome,
+        reference: typeof params.reference === "string" ? params.reference : null,
+      });
+      if (entry.status === "ambiguous") await pauseForReconciliation(issueIdValue, runCtx.companyId, entry.summary, entry.key);
+      return { status: entry.status };
+    });
+    tool(TOOL_CHECK, async (params, runCtx) => {
+      const issueIdValue = await assertIssue(params.issueId, runCtx);
+      const entries = await service.ledgerEntries(runCtx.companyId, { issueId: issueIdValue });
+      return entries.map((e) => ({ key: e.key, kind: e.kind, summary: e.summary, status: e.status, reference: e.reference, updatedAt: e.updatedAt }));
+    });
+
+    ctx.logger.info("smart router ready", { mode: (await service.config()).mode });
+  },
+
+  async onHealth() {
+    return { status: "ok", message: "Smart Router worker is running" };
+  },
+});
+
+export default plugin;
+runWorker(plugin, import.meta.url);

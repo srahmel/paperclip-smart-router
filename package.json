@@ -7,7 +7,7 @@
   "engines": { "node": ">=24.11.0" },
   "repository": "github:srahmel/paperclip-smart-router",
   "license": "MIT",
-  "files": ["dist/manifest.js", "dist/worker.js", "dist/ui/index.js", "README.md", "LICENSE", "CHANGELOG.md"],
+  "files": ["migrations", "dist/manifest.js", "dist/worker.js", "dist/ui/index.js", "README.md", "LICENSE", "CHANGELOG.md"],
   "paperclipPlugin": {
     "manifest": "./dist/manifest.js",
     "worker": "./dist/worker.js",

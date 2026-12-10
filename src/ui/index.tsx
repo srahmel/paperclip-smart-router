@@ -1,0 +1,391 @@
+import { useHostContext, useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
+import { useEffect, useState } from "react";
+import { configurationRevision, latestRevisionId, patchAdapter, rollback, wake } from "./api.ts";
+import styles from "./ui.css";
+
+const ROUTE = "smart-router";
+
+type Provider = {
+  id: string;
+  displayName: string;
+  adapterType: string;
+  subscriptionProfile: string;
+  enabled: boolean;
+  paid: boolean;
+  eligible: boolean;
+  blockedReason: string | null;
+  health: string;
+  quota: string;
+  auth: string;
+  resetAt: string | null;
+  cooldownUntil: string | null;
+  cooldownSource: string | null;
+  lastSuccessAt: string | null;
+  lastFailure: { kind: string; at: string; message: string } | null;
+  capabilities: string[];
+  models: string[];
+};
+type AgentRow = {
+  agentId: string;
+  name: string;
+  adapterType: string;
+  model: string | null;
+  currentProviderId: string | null;
+  currentBlocked: string | null;
+  activeRuns: number;
+  recommendation: { kind: "failover" | "restore"; providerId: string; reason: string } | null;
+  hold: string | null;
+  lastSwitch: { at: string; fromProviderId: string | null; toProviderId: string; kind: string } | null;
+  lastFailedIssueId: string | null;
+};
+type Overview = {
+  mode: "observe" | "assist";
+  generatedAt: string;
+  providers: Provider[];
+  agents: AgentRow[];
+  budget: { enabled: boolean; dailyLimitUsd: number; monthlyLimitUsd: number; spentTodayUsd: number; spentMonthUsd: number };
+};
+type RoutingEvent = { id: string; at: string; type: string; summary: string; providerId: string | null };
+type LedgerEntry = { scopeKey: string; key: string; kind: string; summary: string; status: string; issueId: string | null; updatedAt: string; reference: string | null };
+type Plan = {
+  toProviderId: string;
+  fromProviderId: string | null;
+  patch: { adapterType: string; adapterConfig: Record<string, unknown> };
+  warnings: string[];
+  kind: "failover" | "restore";
+  restoreRevisionId: string | null;
+};
+
+const fmt = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : "—");
+const label = (s: string | null) => (s ? s.replaceAll("_", " ") : "—");
+
+function Status({ provider }: { provider: Provider }) {
+  const tone = !provider.enabled ? "" : provider.eligible ? (provider.health === "degraded" ? "sr-warn" : "sr-ok") : "sr-bad";
+  const text = !provider.enabled ? "disabled" : provider.eligible ? (provider.health === "unknown" ? "eligible" : provider.health) : label(provider.blockedReason);
+  return <span className={`sr-pill ${tone}`}><span className="sr-dot" aria-hidden="true" />{text}</span>;
+}
+
+export function RouterSidebar() {
+  const navigation = useHostNavigation();
+  return (
+    <a {...navigation.linkProps(ROUTE)} className="flex items-center gap-2 rounded-md px-3 py-2 text-sm hover:bg-accent">
+      <span aria-hidden="true">⇄</span>Smart Router
+    </a>
+  );
+}
+
+export function RouterWidget() {
+  const { companyId } = useHostContext();
+  const { data, error } = usePluginData<Overview>("overview", companyId ? { companyId } : undefined);
+  if (!companyId) return null;
+  if (error) return <div className="sr-error">Smart Router status unavailable.</div>;
+  if (!data) return <div className="sr-muted">Loading provider status…</div>;
+  const pending = data.agents.filter((a) => a.recommendation).length;
+  return (
+    <div className="sr-widget">
+      <style>{styles}</style>
+      {data.providers.filter((p) => p.enabled).map((p) => (
+        <div className="sr-widget-row" key={p.id}>
+          <span>{p.displayName}</span>
+          <Status provider={p} />
+        </div>
+      ))}
+      <div className="sr-muted">{pending ? `${pending} agent(s) have a routing recommendation.` : "No routing action needed."}</div>
+    </div>
+  );
+}
+
+export function RouterPage() {
+  const { companyId } = useHostContext();
+  const [tab, setTab] = useState<"providers" | "agents" | "activity" | "ledger" | "settings">("agents");
+  const params = companyId ? { companyId } : undefined;
+  const overview = usePluginData<Overview>("overview", params);
+  const events = usePluginData<RoutingEvent[]>("events", params);
+  const ledger = usePluginData<LedgerEntry[]>("ledger", params);
+  const refreshAll = () => {
+    overview.refresh();
+    events.refresh();
+    ledger.refresh();
+  };
+  useEffect(() => {
+    const t = setInterval(refreshAll, 30_000);
+    return () => clearInterval(t);
+  });
+  if (!companyId) return <div className="sr"><style>{styles}</style>Select a company.</div>;
+  const data = overview.data;
+  const tabs = [
+    ["agents", "Agents"],
+    ["providers", "Providers"],
+    ["activity", "Activity"],
+    ["ledger", "Action ledger"],
+    ["settings", "Settings"],
+  ] as const;
+  return (
+    <div className="sr">
+      <style>{styles}</style>
+      <div className="sr-head">
+        <div>
+          <h1>Smart Router</h1>
+          <div className="sr-muted">
+            {data ? `Mode: ${data.mode === "assist" ? "assisted switching" : "observe only"} · updated ${fmt(data.generatedAt)}` : "Loading…"}
+          </div>
+        </div>
+        <button className="sr-btn" onClick={refreshAll}>Refresh</button>
+      </div>
+      {overview.error && <div className="sr-error">{overview.error.message}</div>}
+      <div className="sr-tabs" role="tablist">
+        {tabs.map(([id, text]) => (
+          <button key={id} role="tab" className="sr-tab" aria-selected={tab === id} onClick={() => setTab(id)}>{text}</button>
+        ))}
+      </div>
+      {tab === "agents" && data && <Agents data={data} onChanged={refreshAll} />}
+      {tab === "providers" && data && <Providers data={data} onChanged={refreshAll} />}
+      {tab === "activity" && <Activity events={events.data ?? []} />}
+      {tab === "ledger" && <Ledger entries={ledger.data ?? []} onChanged={refreshAll} />}
+      {tab === "settings" && <Settings onChanged={refreshAll} />}
+    </div>
+  );
+}
+
+function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) {
+  const planSwitch = usePluginAction("plan-switch");
+  const recordSwitch = usePluginAction("record-switch");
+  const toast = usePluginToast();
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const providerName = (id: string | null) => data.providers.find((p) => p.id === id)?.displayName ?? id ?? "unknown";
+
+  async function apply(agent: AgentRow, kind: "failover" | "restore", targetProviderId: string) {
+    setError(null);
+    setBusy(agent.agentId);
+    try {
+      const plan = (await planSwitch({ agentId: agent.agentId, kind, targetProviderId })) as Plan;
+      const lines = [
+        `${kind === "restore" ? "Restore" : "Switch"} ${agent.name} from ${providerName(plan.fromProviderId)} to ${providerName(plan.toProviderId)}?`,
+        "",
+        `Adapter: ${plan.patch.adapterType}, model: ${String(plan.patch.adapterConfig.model ?? "unchanged")}`,
+        ...plan.warnings,
+        "",
+        "Permissions, instructions, budgets and connector grants are not changed. Paperclip records this as an agent configuration revision.",
+      ];
+      if (!window.confirm(lines.join("\n"))) return;
+      let restoreRevisionId: string | null = null;
+      if (kind === "restore" && plan.restoreRevisionId) {
+        // Exact restore of the configuration that existed before the failover.
+        await rollback(agent.agentId, plan.restoreRevisionId);
+      } else {
+        restoreRevisionId = kind === "failover" ? await latestRevisionId(agent.agentId).catch(() => null) : null;
+        await patchAdapter(agent.agentId, plan.patch, await configurationRevision(agent.agentId));
+      }
+      await recordSwitch({
+        agentId: agent.agentId,
+        fromProviderId: plan.fromProviderId,
+        toProviderId: plan.toProviderId,
+        kind,
+        restoreRevisionId,
+        reason: agent.recommendation?.reason ?? "operator decision",
+      });
+      if (kind === "failover" && agent.lastFailedIssueId && window.confirm("Wake the agent now so it continues its interrupted task on the new provider?")) {
+        await wake(agent.agentId, "Smart Router: continue after provider switch");
+      }
+      toast({ title: `${agent.name} now uses ${providerName(plan.toProviderId)}`, tone: "success" });
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Switch failed");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <section>
+      {data.mode !== "assist" && <p className="sr-notice">Observe mode: recommendations are shown but switching is disabled. Change the mode in Settings.</p>}
+      {error && <p className="sr-error" role="alert">{error}</p>}
+      <div className="sr-table-wrap">
+        <table>
+          <thead>
+            <tr><th>Agent</th><th>Provider</th><th>State</th><th>Recommendation</th><th /></tr>
+          </thead>
+          <tbody>
+            {data.agents.map((a) => (
+              <tr key={a.agentId}>
+                <td>{a.name}</td>
+                <td>{providerName(a.currentProviderId)}<div className="sr-muted">{a.adapterType}{a.model ? ` · ${a.model}` : ""}</div></td>
+                <td>
+                  {a.activeRuns ? <span className="sr-pill sr-ok"><span className="sr-dot" />running</span> : a.currentBlocked ? <span className="sr-pill sr-bad"><span className="sr-dot" />{label(a.currentBlocked)}</span> : <span className="sr-muted">ready</span>}
+                  {a.lastSwitch && <div className="sr-muted">last switch {fmt(a.lastSwitch.at)}</div>}
+                </td>
+                <td>
+                  {a.recommendation ? <>{a.recommendation.kind === "restore" ? "Restore" : "Switch to"} <strong>{providerName(a.recommendation.providerId)}</strong><div className="sr-muted">{a.recommendation.reason}</div></> : <span className="sr-muted">—</span>}
+                  {a.hold && <div className="sr-muted">On hold: {a.hold}</div>}
+                </td>
+                <td>
+                  {a.recommendation && (
+                    <button
+                      className="sr-btn sr-btn-primary"
+                      disabled={data.mode !== "assist" || busy !== null || a.activeRuns > 0 || Boolean(a.hold)}
+                      onClick={() => apply(a, a.recommendation!.kind, a.recommendation!.providerId)}
+                    >
+                      {busy === a.agentId ? "Applying…" : a.recommendation.kind === "restore" ? "Restore" : "Switch"}
+                    </button>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+function Providers({ data, onChanged }: { data: Overview; onChanged: () => void }) {
+  const setEnabled = usePluginAction("set-provider-enabled");
+  const reset = usePluginAction("reset-provider");
+  const [error, setError] = useState<string | null>(null);
+  const run = async (fn: () => Promise<unknown>) => {
+    setError(null);
+    try {
+      await fn();
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Request failed");
+    }
+  };
+  return (
+    <section>
+      {error && <p className="sr-error" role="alert">{error}</p>}
+      <div className="sr-table-wrap">
+        <table>
+          <thead>
+            <tr><th>Provider</th><th>Status</th><th>Quota</th><th>Reset / cooldown</th><th>Last success</th><th>Last failure</th><th /></tr>
+          </thead>
+          <tbody>
+            {data.providers.map((p) => (
+              <tr key={p.id}>
+                <td>{p.displayName}<div className="sr-muted">{p.adapterType} · {p.subscriptionProfile}{p.paid ? " · paid" : ""}</div><div className="sr-muted">{p.capabilities.join(", ")}</div></td>
+                <td><Status provider={p} /><div className="sr-muted">auth: {p.auth}</div></td>
+                <td>{label(p.quota)}</td>
+                <td>
+                  {p.resetAt ? `reset ${fmt(p.resetAt)}` : p.cooldownUntil ? "reset unknown" : "—"}
+                  {p.cooldownUntil && <div className="sr-muted">eligible after {fmt(p.cooldownUntil)}{p.cooldownSource === "configured_default" ? " (configured cooldown)" : ""}</div>}
+                </td>
+                <td>{fmt(p.lastSuccessAt)}</td>
+                <td>{p.lastFailure ? <>{label(p.lastFailure.kind)}<div className="sr-muted">{fmt(p.lastFailure.at)}</div></> : "—"}</td>
+                <td>
+                  <div className="sr-actions">
+                    <button className="sr-btn" onClick={() => run(() => setEnabled({ providerId: p.id, enabled: !p.enabled }))}>{p.enabled ? "Disable" : "Enable"}</button>
+                    {(p.auth === "expired" || !p.eligible) && p.enabled && (
+                      <button className="sr-btn" title="Use after signing in again or fixing the provider" onClick={() => run(() => reset({ providerId: p.id }))}>Mark fixed</button>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="sr-muted">
+        Quota and reset times come only from what the provider CLI reported to Paperclip. The router sends no probe requests, so unknown values stay unknown.
+        Paid API fallback: {data.budget.enabled ? `enabled, $${data.budget.spentTodayUsd.toFixed(2)} of $${data.budget.dailyLimitUsd} today` : "disabled"}.
+      </p>
+    </section>
+  );
+}
+
+function Activity({ events }: { events: RoutingEvent[] }) {
+  if (!events.length) return <p className="sr-muted">No routing activity yet.</p>;
+  return (
+    <ul className="sr-events">
+      {events.map((e) => (
+        <li key={e.id}><span className="sr-muted">{fmt(e.at)} · {label(e.type)}</span><div>{e.summary}</div></li>
+      ))}
+    </ul>
+  );
+}
+
+function Ledger({ entries, onChanged }: { entries: LedgerEntry[]; onChanged: () => void }) {
+  const resolve = usePluginAction("ledger-resolve");
+  const [error, setError] = useState<string | null>(null);
+  if (!entries.length) return <p className="sr-muted">No external actions recorded. Agents record them with the action_ledger tools.</p>;
+  const act = async (scopeKey: string, decision: "done" | "retry") => {
+    setError(null);
+    try {
+      await resolve({ scopeKey, decision });
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Request failed");
+    }
+  };
+  return (
+    <section>
+      {error && <p className="sr-error" role="alert">{error}</p>}
+      <div className="sr-table-wrap">
+        <table>
+          <thead><tr><th>Action</th><th>Kind</th><th>Status</th><th>Updated</th><th /></tr></thead>
+          <tbody>
+            {entries.map((e) => (
+              <tr key={e.scopeKey}>
+                <td>{e.summary}<div className="sr-muted">{e.key}{e.reference ? ` · ${e.reference}` : ""}</div></td>
+                <td>{label(e.kind)}</td>
+                <td>{e.status === "ambiguous" ? <span className="sr-pill sr-bad"><span className="sr-dot" />needs reconciliation</span> : label(e.status)}</td>
+                <td>{fmt(e.updatedAt)}</td>
+                <td>
+                  {e.status === "ambiguous" && (
+                    <div className="sr-actions">
+                      <button className="sr-btn" onClick={() => act(e.scopeKey, "done")}>It happened</button>
+                      <button className="sr-btn" onClick={() => act(e.scopeKey, "retry")}>Safe to retry</button>
+                    </div>
+                  )}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+function Settings({ onChanged }: { onChanged: () => void }) {
+  const config = usePluginData<unknown>("config");
+  const save = usePluginAction("save-config");
+  const [text, setText] = useState<string | null>(null);
+  const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
+  useEffect(() => {
+    if (config.data && text === null) setText(JSON.stringify(config.data, null, 2));
+  }, [config.data, text]);
+  const submit = async () => {
+    setMessage(null);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text ?? "");
+    } catch {
+      setMessage({ error: true, text: "The configuration is not valid JSON." });
+      return;
+    }
+    try {
+      const saved = await save({ config: parsed });
+      setText(JSON.stringify(saved, null, 2));
+      setMessage({ error: false, text: "Saved." });
+      config.refresh();
+      onChanged();
+    } catch (err) {
+      setMessage({ error: true, text: err instanceof Error ? err.message : "Save failed" });
+    }
+  };
+  return (
+    <section>
+      <p className="sr-muted">
+        Versioned configuration (schemaVersion 1): providers, fallback chain, per-agent policies (keyed by agent id), task rules, failover timings and the paid-API budget.
+        Provider overlays may only set model and effort-style keys; permission, sandbox, command and environment keys are rejected.
+      </p>
+      <textarea aria-label="Smart Router configuration" value={text ?? ""} onChange={(e) => setText(e.target.value)} spellCheck={false} />
+      <div className="sr-actions">
+        <button className="sr-btn sr-btn-primary" onClick={submit} disabled={text === null}>Save configuration</button>
+        <button className="sr-btn" onClick={() => setText(config.data ? JSON.stringify(config.data, null, 2) : null)}>Discard changes</button>
+      </div>
+      {message && <p className={message.error ? "sr-error" : "sr-muted"} role="status">{message.text}</p>}
+    </section>
+  );
+}
