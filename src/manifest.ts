@@ -2,7 +2,6 @@ import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
 import pkg from "../package.json" with { type: "json" };
 
 export const PLUGIN_ID = "srahmel.smart-router";
-export const ROUTE = "smart-router";
 export const JOB_MAINTENANCE = "maintenance";
 export const TOOL_BEGIN = "action_ledger_begin";
 export const TOOL_COMPLETE = "action_ledger_complete";
@@ -127,8 +126,8 @@ const manifest: PaperclipPluginManifestV1 = {
   ],
   ui: {
     slots: [
-      // Lives under Company Settings: it is an admin tool, not a daily workspace page.
-      { type: "companySettingsPage", id: "smart-router", displayName: "Smart Router", routePath: ROUTE, exportName: "RouterPage" },
+      // Lives on the plugin's own page under Settings → Plugins: an admin tool, not a daily workspace page.
+      { type: "settingsPage", id: "smart-router", displayName: "Smart Router", exportName: "RouterPage" },
       { type: "dashboardWidget", id: "smart-router-status", displayName: "Provider status", exportName: "RouterWidget" },
     ],
   },

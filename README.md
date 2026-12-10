@@ -5,7 +5,7 @@ A self-hosted [Paperclip](https://github.com/paperclipai/paperclip) plugin that 
 No gateway and no extra service: agents keep running on the official Codex, Claude Code and Gemini CLIs, each signed in with the owner's own login.
 
 > [!IMPORTANT]
-> **Automatic switching requires a Paperclip API key.** Paperclip does not let plugins change an agent's CLI or model, so the router makes that change through Paperclip's API with a dedicated board API key. Without the key, the router only detects limits and recommends the next CLI or model; agents wait for the reset unless a board user clicks **Switch**. Set the key up once with [`scripts/enable-auto-switch.ps1`](scripts/enable-auto-switch.ps1), then set `"mode": "auto"`. See [Enable automatic switching](docs/operations.md#enable-automatic-switching).
+> **Automatic switching requires a Paperclip API key.** Paperclip does not let plugins change an agent's CLI or model, so the router makes that change through Paperclip's API with a dedicated board API key. Without the key, the router only detects limits and recommends the next CLI or model; agents wait for the reset unless a board user clicks **Switch**. Set the key up once with [`scripts/enable-auto-switch.mjs`](scripts/enable-auto-switch.mjs) (Linux, macOS and Windows; `scripts/enable-auto-switch.ps1` is a Windows wrapper), then set `"mode": "auto"`. See [Enable automatic switching](docs/operations.md#enable-automatic-switching).
 
 ## What it does
 
@@ -21,15 +21,19 @@ No gateway and no extra service: agents keep running on the official Codex, Clau
 
 ## How automatic switching works
 
-Paperclip's plugin API cannot change an agent's adapter or model. Until it can, automatic mode uses a dedicated, expiring Paperclip board API key that the operator stores in Paperclip's own secret store with [`scripts/enable-auto-switch.ps1`](scripts/enable-auto-switch.ps1). The worker resolves it for each switch and only calls Paperclip's agent configuration, revision, rollback and wakeup endpoints on `127.0.0.1`, with optimistic revision checks and full audit. **Without a key there is no automatic switching**: the router recommends the switch and waits for a click. A plugin capability that makes the key unnecessary is proposed upstream; see [ADR 001](docs/adr/001-routing-architecture.md) and [the proposal](docs/upstream-agents-adapter-capability.md).
+Paperclip's plugin API cannot change an agent's adapter or model. Until it can, automatic mode uses a dedicated, expiring Paperclip board API key that the operator stores in Paperclip's own secret store with [`scripts/enable-auto-switch.mjs`](scripts/enable-auto-switch.mjs) (Linux, macOS and Windows; `scripts/enable-auto-switch.ps1` is a Windows wrapper). The worker resolves it for each switch and only calls Paperclip's agent configuration, revision, rollback and wakeup endpoints on `127.0.0.1`, with optimistic revision checks and full audit. **Without a key there is no automatic switching**: the router recommends the switch and waits for a click. A plugin capability that makes the key unnecessary is proposed upstream; see [ADR 001](docs/adr/001-routing-architecture.md) and [the proposal](docs/upstream-agents-adapter-capability.md).
 
 ## Quick start
 
-```powershell
+The plugin runs on Linux, macOS and Windows (Node.js ≥ 24.11).
+
+```sh
 pnpm install
 pnpm verify
 pnpm --dir <paperclip-checkout> paperclipai plugin install --local "<absolute path to this checkout>"
 ```
+
+The router lives on its plugin page: **Settings → Plugins → Smart Router**. There is no workspace page or sidebar link.
 
 For automatic switching, add the API key next: see [Enable automatic switching](docs/operations.md#enable-automatic-switching).
 

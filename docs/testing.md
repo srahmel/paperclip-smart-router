@@ -15,6 +15,7 @@ The 22 acceptance scenarios run with `modelFailover` off, so each subscription i
 | `tests/classify.test.ts` | Real adapter error codes (`codex_local`, `claude_local`, `gemini_local`); reset handling |
 | `tests/plugin.test.ts` | Worker with the official `@paperclipai/plugin-sdk/testing` harness: capabilities, events → recommendation, activity and audit row, board-only actions, configuration validation, agent ledger tools with cross-agent protection, handler fault isolation, automatic switch end to end against a mocked Paperclip API (PATCH body, bearer header, exact failed-run retry, no key in any output), auto mode without a key |
 | `tests/cli.test.ts` | CLI detection: adapter list parsing, which login signals are trusted, environment test summary, login-based blocking and its release |
+| `tests/setup-script.test.ts` | Cross-platform setup script: options, local-only API address, key never on a command line or in output, company selection, missing CLI login |
 | `tests/priority.test.ts` | Priority editor helpers: reordering, CLI order, agent overrides that keep other policy keys, task rules that keep capability-only rules |
 | `tests/models.test.ts` | Model detection helpers: listing formats, invalid ids, ordering, providers excluded from detection, configuration still valid after edits |
 | `tests/auto.test.ts` | Model-level limits and model-then-CLI order, provider-reported versus unknown resets, home target and exact restore after a chain of failovers, proactive switching of idle agents on a shared limit, active-run protection, hourly cap, manual-edit protection, configuration validation, loopback-only API client |
@@ -48,9 +49,11 @@ The 22 acceptance scenarios run with `modelFailover` off, so each subscription i
 
 ## Results (2026-12-10, Windows, Node 26.13)
 
-`pnpm verify`: typecheck clean; 63 tests, 63 passed, 0 failed; build produced `dist/manifest.js`, `dist/worker.js`, `dist/ui/index.js`.
+`pnpm verify`: typecheck clean; 67 tests, 67 passed, 0 failed; build produced `dist/manifest.js`, `dist/worker.js`, `dist/ui/index.js`.
 
 ## Not covered by automated tests
 
 - The switch flow against a live Paperclip API (revision PATCH, rollback, failed-run retry). The worker test uses a mocked API; the live check is the controlled smoke test in [operations](operations.md).
 - Real provider quota exhaustion. Intentionally not tested: no subscription is exhausted on purpose.
+
+The suite also passes on Linux (Node 24 container: install, typecheck, tests and build).

@@ -1,12 +1,11 @@
 import { useHostContext, useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
 import { useEffect, useState } from "react";
-import { adapterList, adapterModels, loginSignal, testEnvironment, configurationRevision, latestRevisionId, patchAdapter, rollback, wake } from "./api.ts";
+import { listSecrets, pluginSettings, savePluginSettings, adapterList, adapterModels, loginSignal, testEnvironment, configurationRevision, latestRevisionId, patchAdapter, rollback, wake } from "./api.ts";
 import { isLocalCli, trustedLoginSignal, parseAdapterList, parseLoginSignal, summarizeEnvironmentTest, type AdapterInfo, type CliTestSummary, type LoginSignal } from "../core/cli.ts";
 import { hasPreference, moveItem, setAgentOverride, setDefaultChain, setTaskRules, type AgentOverride, type TaskRuleInput } from "../core/priority.ts";
 import { detectable, modelRows, moveUp, parseModelListing, toggleModel, withProviderModels } from "../core/models.ts";
 import styles from "./ui.css";
 
-const ROUTE = "smart-router";
 
 type Provider = {
   id: string;
@@ -90,7 +89,7 @@ export function RouterWidget() {
         </div>
       ))}
       <div className="sr-muted">{pending ? `${pending} agent(s) have a routing recommendation.` : "No routing action needed."}</div>
-      <a {...navigation.linkProps(`/company/settings/${ROUTE}`)} className="sr-muted">Open Smart Router settings</a>
+      <a {...navigation.linkProps("/company/settings/instance/plugins/srahmel.smart-router")} className="sr-muted">Open Smart Router settings</a>
     </div>
   );
 }
@@ -393,6 +392,7 @@ function Settings({ agents, onChanged }: { agents: AgentRow[]; onChanged: () => 
         Versioned configuration (schemaVersion 1): providers, fallback chain, per-agent policies (keyed by agent id), task rules, failover timings and the paid-API budget.
         Set "mode" to "auto" for automatic switching (needs the Paperclip API key in the plugin settings), "assist" to confirm each switch, or "observe". Each provider lists its models in fallback order; "modelFailover": false skips model-level fallback. Provider overlays may only set model and effort-style keys; permission, sandbox, command and environment keys are rejected.
       </p>
+      <ApiKeySettings />
       {text !== null && <PriorityEditor text={text} onChange={setText} agents={agents} />}
       {text !== null && <ModelDetector text={text} onChange={setText} />}
       <textarea aria-label="Smart Router configuration" value={text ?? ""} onChange={(e) => setText(e.target.value)} spellCheck={false} />
@@ -744,6 +744,82 @@ function PriorityEditor({ text, onChange, agents }: { text: string; onChange: (t
         </fieldset>
       ))}
       <button className="sr-btn" onClick={() => apply(() => setTaskRules(text, [...rules, { match: `keyword ${rules.length + 1}`, preferProviders: chain.slice(0, 1) }]))}>Add task rule</button>
+    </div>
+  );
+}
+
+type SecretMeta = { id: string; name: string; status?: string; deletedAt?: string | null; description?: string | null };
+
+/**
+ * The automatic-switching key binding. Paperclip shows a plugin's own page in
+ * place of its generated settings form, so the router offers the same choice
+ * here: which company secret holds the Paperclip board API key, and the API
+ * address. Only secret names and ids are read; values never reach the page.
+ */
+function ApiKeySettings() {
+  const { companyId } = useHostContext();
+  const [secrets, setSecrets] = useState<SecretMeta[] | null>(null);
+  const [secretId, setSecretId] = useState("");
+  const [apiBase, setApiBase] = useState("http://127.0.0.1:3100");
+  const [saved, setSaved] = useState<{ secretId: string; apiBase: string } | null>(null);
+  const [message, setMessage] = useState<{ error: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    if (!companyId) return;
+    void (async () => {
+      try {
+        const [list, settings] = await Promise.all([listSecrets(companyId), pluginSettings(companyId)]);
+        const rows = (Array.isArray(list) ? list : ((list as { secrets?: unknown[] })?.secrets ?? [])) as SecretMeta[];
+        setSecrets(rows.filter((s) => !s.deletedAt && (s.status ?? "active") === "active").sort((a, b) => a.name.localeCompare(b.name)));
+        const cfg = ((settings as { configJson?: unknown })?.configJson ?? settings ?? {}) as { paperclipApiBase?: string; paperclipApiKey?: { secretId?: string } };
+        const current = { secretId: cfg.paperclipApiKey?.secretId ?? "", apiBase: cfg.paperclipApiBase ?? "http://127.0.0.1:3100" };
+        setSecretId(current.secretId);
+        setApiBase(current.apiBase);
+        setSaved(current);
+      } catch (err) {
+        setMessage({ error: true, text: err instanceof Error ? err.message : "Could not read the key settings." });
+      }
+    })();
+  }, [companyId]);
+
+  async function save() {
+    if (!companyId) return;
+    setMessage(null);
+    try {
+      await savePluginSettings(companyId, {
+        paperclipApiBase: apiBase.trim(),
+        ...(secretId ? { paperclipApiKey: { type: "secret_ref", secretId } } : {}),
+      });
+      setSaved({ secretId, apiBase: apiBase.trim() });
+      setMessage({ error: false, text: "Saved. The router checks the key within a minute." });
+    } catch (err) {
+      setMessage({ error: true, text: err instanceof Error ? err.message : "Save failed (only instance admins can change this)." });
+    }
+  }
+
+  const changed = saved !== null && (saved.secretId !== secretId || saved.apiBase !== apiBase.trim());
+  return (
+    <div className="sr-card">
+      <strong>Paperclip API key for automatic switching</strong>
+      <p className="sr-muted">
+        Required for "auto" mode. Choose the secret that holds a <strong>Paperclip board API key</strong>, not a provider key such as OpenAI or Anthropic.
+        Create one with <code>node scripts/enable-auto-switch.mjs</code> (Windows: <code>scripts/enable-auto-switch.ps1</code>); it stores the key and selects it here.
+      </p>
+      <div className="sr-actions">
+        <label>Secret{" "}
+          <select value={secretId} onChange={(e) => setSecretId(e.target.value)} disabled={!secrets}>
+            <option value="">— none (switching stays manual) —</option>
+            {(secrets ?? []).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            {secretId && secrets && !secrets.some((s) => s.id === secretId) && <option value={secretId}>Unknown or deleted secret</option>}
+          </select>
+        </label>
+        <label>API address{" "}
+          <input value={apiBase} onChange={(e) => setApiBase(e.target.value)} aria-label="Paperclip API address" spellCheck={false} />
+        </label>
+        <button className="sr-btn sr-btn-primary" onClick={save} disabled={!changed}>Save key settings</button>
+      </div>
+      <p className="sr-muted">The API address is this Paperclip on the same machine (normally http://127.0.0.1:3100), even when you open Paperclip through another address.</p>
+      {message && <p className={message.error ? "sr-error" : "sr-muted"} role="status">{message.text}</p>}
     </div>
   );
 }

@@ -84,3 +84,20 @@ export async function loginSignal(companyId: string, adapterType: string): Promi
 export async function testEnvironment(companyId: string, adapterType: string): Promise<unknown> {
   return request<unknown>("POST", "/companies/" + encodeURIComponent(companyId) + "/adapters/" + encodeURIComponent(adapterType) + "/test-environment", { adapterConfig: {} });
 }
+
+const PLUGIN_KEY = "srahmel.smart-router";
+
+/** Secret metadata (names and ids only; Paperclip never returns values here). */
+export async function listSecrets(companyId: string): Promise<unknown> {
+  return request<unknown>("GET", "/companies/" + encodeURIComponent(companyId) + "/secrets");
+}
+
+/** The plugin's instance settings for a company (API address and secret reference). */
+export async function pluginSettings(companyId: string): Promise<unknown> {
+  return request<unknown>("GET", "/plugins/" + PLUGIN_KEY + "/config?companyId=" + encodeURIComponent(companyId));
+}
+
+/** Saves the plugin's instance settings. Paperclip allows this only for instance admins. */
+export async function savePluginSettings(companyId: string, configJson: Json): Promise<unknown> {
+  return request<unknown>("POST", "/plugins/" + PLUGIN_KEY + "/config", { companyId, configJson });
+}

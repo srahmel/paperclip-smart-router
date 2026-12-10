@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 – 2026-12-11
+
+- **Linux and macOS support for the setup**: new cross-platform `scripts/enable-auto-switch.mjs` (Node.js). `enable-auto-switch.ps1` is now a thin Windows wrapper around it. Verified on Linux: install, typecheck, tests and build.
+- Moved the router to its plugin page, **Settings → Plugins → Smart Router**, instead of a separate Company Settings entry.
+- Because a plugin page replaces Paperclip's generated settings form, the Settings tab now has **Paperclip API key for automatic switching**: pick the secret that holds the board key and set the API address. Only secret names are read.
+
 ## 0.5.0 – 2026-12-11
 
 - Moved the Smart Router page to **Company Settings → Smart Router** (`/company/settings/smart-router`) and removed the workspace page and sidebar link. The dashboard widget links to the new place.

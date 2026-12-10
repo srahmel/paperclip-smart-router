@@ -1,6 +1,6 @@
 {
   "name": "@srahmel/paperclip-smart-router",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Subscription-aware provider failover, quota cooldowns and routing audit for Paperclip agents",
   "type": "module",
   "packageManager": "pnpm@9.15.4",
@@ -12,6 +12,7 @@
   "files": [
     "migrations",
     "scripts/enable-auto-switch.ps1",
+    "scripts/enable-auto-switch.mjs",
     "dist/manifest.js",
     "dist/worker.js",
     "dist/ui/index.js",

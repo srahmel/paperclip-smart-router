@@ -8,7 +8,9 @@
 
 ## Install (local path)
 
-```powershell
+The plugin and its scripts run on Linux, macOS and Windows. Examples use POSIX shell syntax; on Windows use the same commands in PowerShell with Windows paths.
+
+```sh
 git clone https://github.com/srahmel/paperclip-smart-router.git
 cd paperclip-smart-router
 pnpm install
@@ -17,9 +19,9 @@ pnpm verify
 
 Install the checkout's absolute path through the Paperclip plugin API. On an authenticated instance, sign the CLI in first: the command prints a challenge, which an instance admin approves in the browser.
 
-```powershell
+```sh
 pnpm paperclipai auth login --api-base http://127.0.0.1:3100
-pnpm paperclipai plugin install --local "C:\path\to\paperclip-smart-router" --api-base http://127.0.0.1:3100
+pnpm paperclipai plugin install --local "/path/to/paperclip-smart-router" --api-base http://127.0.0.1:3100
 pnpm paperclipai plugin inspect srahmel.smart-router --api-base http://127.0.0.1:3100
 ```
 
@@ -44,11 +46,19 @@ The install runs `migrations/001_routing_events.sql` in the namespace `plugin_sm
 1. Keep the Paperclip CLI signed in as an instance admin (see above).
 2. From the Paperclip checkout, run the setup script. It creates a dedicated board API key (expiring after 90 days by default), stores it as a Paperclip secret and binds it to the plugin. The key is never printed.
 
+   ```sh
+   # Linux, macOS or Windows
+   node /path/to/paperclip-smart-router/scripts/enable-auto-switch.mjs --ttl-days 90
+   ```
+
    ```powershell
+   # Windows wrapper with the same options
    & "C:\path\to\paperclip-smart-router\scripts\enable-auto-switch.ps1" -TtlDays 90
    ```
 
-3. On the Smart Router **Settings** tab, set `"mode": "auto"` and save. Check that each provider's `models` list is in the fallback order you want.
+   With several companies, add `--company-id <id>` (`-CompanyId` on Windows). To use an existing secret instead, pick it under **Paperclip API key for automatic switching** on the Smart Router **Settings** tab.
+
+3. Open **Settings → Plugins → Smart Router**. On its **Settings** tab, set `"mode": "auto"` and save. Check that each provider's `models` list is in the fallback order you want.
 4. Within a minute the Agents tab shows "Automatic switching is on … API key works". The worker checks the key every ten minutes with one read-only call. If Paperclip rejects it, the notice turns red; the key must be a Paperclip board API key, not an OpenAI, Anthropic or other provider key. Switching waits until the key works.
 
 Key rotation: run the script again before the key expires; it binds the new secret. Revoke the old key with `pnpm paperclipai token board revoke <keyId>` (`token board list` shows the ids). To stop automatic switching, set `"mode": "assist"` or remove the key from the plugin settings.

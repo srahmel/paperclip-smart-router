@@ -178,7 +178,7 @@ const plugin = definePlugin({
       const status = err instanceof HostApiError ? err.status : 0;
       const raw = err instanceof Error ? err.message : "";
       if (status === 401 || status === 403 || /token did not verify|unauthori[sz]ed/i.test(raw)) {
-        return `Paperclip rejected the API key${status ? ` (HTTP ${status})` : ""}. It must be a Paperclip board API key (created with scripts/enable-auto-switch.ps1), not an OpenAI, Anthropic or other provider key.`;
+        return `Paperclip rejected the API key${status ? ` (HTTP ${status})` : ""}. It must be a Paperclip board API key (created with scripts/enable-auto-switch.mjs), not an OpenAI, Anthropic or other provider key.`;
       }
       return `${prefix}: ${raw ? redactText(raw, 200) : "error"}`;
     };
