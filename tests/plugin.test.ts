@@ -16,6 +16,7 @@ const USER = { actor: { type: "user" as const, userId: "user-1" }, companyId: CO
 async function setup() {
   const h = createTestHarness({ manifest });
   h.seed({
+    companies: [{ id: COMPANY, name: "Test company" }] as never,
     agents: [
       { id: agentId(1), companyId: COMPANY, name: "Coder", status: "idle", adapterType: "codex_local", adapterConfig: { model: "gpt-6.2-sol", dangerouslyBypassApprovalsAndSandbox: false } },
       { id: agentId(2), companyId: COMPANY, name: "Writer", status: "idle", adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5-5" } },
@@ -147,6 +148,33 @@ describe("plugin worker", () => {
         assert.ok(!everything.includes(KEY), "the API key never appears in events, activity, logs or the audit table");
       } finally {
         restore();
+      }
+    });
+
+    it("checks the API key in the background and explains a rejected key", async () => {
+      const { h, calls, restore } = await autoSetup();
+      try {
+        await h.runJob("maintenance");
+        let overview = await h.getData<{ autoSwitch: { ready: boolean; detail: string } }>("overview", { companyId: COMPANY });
+        assert.equal(overview.autoSwitch.ready, true);
+        assert.match(overview.autoSwitch.detail, /API key works/);
+        assert.ok(calls.every((c) => c.method === "GET"), "the key check only reads");
+        const checks = calls.length;
+        await h.runJob("maintenance");
+        assert.equal(calls.length, checks, "the key is checked at most every ten minutes");
+      } finally {
+        restore();
+      }
+      const rejected = await autoSetup();
+      try {
+        globalThis.fetch = (async () => ({ ok: false, status: 401, text: async () => JSON.stringify({ error: "Unauthorized" }) })) as never;
+        await rejected.h.runJob("maintenance");
+        const overview = await rejected.h.getData<{ autoSwitch: { ready: boolean; detail: string } }>("overview", { companyId: COMPANY });
+        assert.equal(overview.autoSwitch.ready, false);
+        assert.match(overview.autoSwitch.detail, /rejected the API key \(HTTP 401\).*not an OpenAI/);
+        assert.ok(!overview.autoSwitch.detail.includes(KEY));
+      } finally {
+        rejected.restore();
       }
     });
 

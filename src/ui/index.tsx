@@ -2,6 +2,7 @@ import { useHostContext, useHostNavigation, usePluginAction, usePluginData, useP
 import { useEffect, useState } from "react";
 import { adapterList, adapterModels, loginSignal, testEnvironment, configurationRevision, latestRevisionId, patchAdapter, rollback, wake } from "./api.ts";
 import { isLocalCli, trustedLoginSignal, parseAdapterList, parseLoginSignal, summarizeEnvironmentTest, type AdapterInfo, type CliTestSummary, type LoginSignal } from "../core/cli.ts";
+import { hasPreference, moveItem, setAgentOverride, setDefaultChain, setTaskRules, type AgentOverride, type TaskRuleInput } from "../core/priority.ts";
 import { detectable, modelRows, moveUp, parseModelListing, toggleModel, withProviderModels } from "../core/models.ts";
 import styles from "./ui.css";
 
@@ -148,7 +149,7 @@ export function RouterPage() {
       {tab === "providers" && data && <Providers data={data} onChanged={refreshAll} />}
       {tab === "activity" && <Activity events={events.data ?? []} />}
       {tab === "ledger" && <Ledger entries={ledger.data ?? []} onChanged={refreshAll} />}
-      {tab === "settings" && <Settings onChanged={refreshAll} />}
+      {tab === "settings" && <Settings agents={data?.agents ?? []} onChanged={refreshAll} />}
     </div>
   );
 }
@@ -366,7 +367,7 @@ function Ledger({ entries, onChanged }: { entries: LedgerEntry[]; onChanged: () 
   );
 }
 
-function Settings({ onChanged }: { onChanged: () => void }) {
+function Settings({ agents, onChanged }: { agents: AgentRow[]; onChanged: () => void }) {
   const config = usePluginData<unknown>("config");
   const save = usePluginAction("save-config");
   const [text, setText] = useState<string | null>(null);
@@ -399,6 +400,7 @@ function Settings({ onChanged }: { onChanged: () => void }) {
         Versioned configuration (schemaVersion 1): providers, fallback chain, per-agent policies (keyed by agent id), task rules, failover timings and the paid-API budget.
         Set "mode" to "auto" for automatic switching (needs the Paperclip API key in the plugin settings), "assist" to confirm each switch, or "observe". Each provider lists its models in fallback order; "modelFailover": false skips model-level fallback. Provider overlays may only set model and effort-style keys; permission, sandbox, command and environment keys are rejected.
       </p>
+      {text !== null && <PriorityEditor text={text} onChange={setText} agents={agents} />}
       {text !== null && <ModelDetector text={text} onChange={setText} />}
       <textarea aria-label="Smart Router configuration" value={text ?? ""} onChange={(e) => setText(e.target.value)} spellCheck={false} />
       <div className="sr-actions">
@@ -410,7 +412,7 @@ function Settings({ onChanged }: { onChanged: () => void }) {
   );
 }
 
-type ConfigProvider = { id: string; displayName?: string; adapterType: string; configIncludes?: string; paid?: boolean; models?: string[] };
+type ConfigProvider = { id: string; displayName?: string; enabled?: boolean; adapterType: string; configIncludes?: string; paid?: boolean; models?: string[] };
 
 /**
  * Reads the models Paperclip reports for each provider's adapter and lets the
@@ -601,6 +603,154 @@ function CliPanel({ providers, onChanged }: { providers: Provider[]; onChanged: 
           Also supported by Paperclip, not used by the router: {others.map((a) => a.type).join(", ")}. Add one as a provider in Settings to use it as a fallback.
         </p>
       )}
+    </div>
+  );
+}
+
+type PriorityConfig = {
+  defaultChain?: string[];
+  providers?: ConfigProvider[];
+  agentPolicies?: Record<string, { chain?: string[]; preferredProvider?: string; preferredModel?: string }>;
+  taskRules?: Array<{ match: string; preferProviders?: string[] }>;
+};
+
+/**
+ * An ordered pick list: ticked items in priority order (drag or use the
+ * arrows), unticked items below. Used for the CLI order, agent overrides and
+ * task rules.
+ */
+function OrderList({ all, selected, label, onChange }: { all: string[]; selected: string[]; label: (id: string) => string; onChange: (next: string[]) => void }) {
+  const [dragging, setDragging] = useState<number | null>(null);
+  const rest = all.filter((id) => !selected.includes(id));
+  return (
+    <ol className="sr-order">
+      {selected.map((id, i) => (
+        <li
+          key={id}
+          draggable
+          className={dragging === i ? "sr-dragging" : ""}
+          onDragStart={() => setDragging(i)}
+          onDragEnd={() => setDragging(null)}
+          onDragOver={(e) => e.preventDefault()}
+          onDrop={(e) => { e.preventDefault(); if (dragging !== null) onChange(moveItem(selected, dragging, i)); setDragging(null); }}
+        >
+          <span className="sr-grip" aria-hidden="true">⋮⋮</span>
+          <input type="checkbox" checked aria-label={`Use ${label(id)}`} onChange={() => onChange(selected.filter((x) => x !== id))} />
+          <span className="sr-order-name">{i + 1}. {label(id)}</span>
+          <button className="sr-btn" aria-label={`Move ${label(id)} up`} disabled={i === 0} onClick={() => onChange(moveItem(selected, i, i - 1))}>↑</button>
+          <button className="sr-btn" aria-label={`Move ${label(id)} down`} disabled={i === selected.length - 1} onClick={() => onChange(moveItem(selected, i, i + 1))}>↓</button>
+        </li>
+      ))}
+      {rest.map((id) => (
+        <li key={id} className="sr-order-off">
+          <span className="sr-grip" aria-hidden="true" />
+          <input type="checkbox" checked={false} aria-label={`Use ${label(id)}`} onChange={() => onChange([...selected, id])} />
+          <span className="sr-order-name sr-muted">{label(id)}</span>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/**
+ * Edits the routing priorities: the default CLI order, per-agent overrides
+ * (picked by name) and task rules. Changes go into the configuration editor
+ * below and apply only when saved.
+ */
+function PriorityEditor({ text, onChange, agents }: { text: string; onChange: (text: string) => void; agents: AgentRow[] }) {
+  const [error, setError] = useState<string | null>(null);
+  const [newAgent, setNewAgent] = useState("");
+  let config: PriorityConfig;
+  try {
+    config = JSON.parse(text) as PriorityConfig;
+  } catch {
+    return <div className="sr-card"><strong>Priorities</strong><p className="sr-error">Fix the JSON below to edit priorities here.</p></div>;
+  }
+  const providers = Array.isArray(config.providers) ? config.providers : [];
+  const ids = providers.map((p) => p.id);
+  const label = (id: string) => {
+    const p = providers.find((x) => x.id === id);
+    return p ? `${p.displayName ?? id}${p.enabled === false ? " (disabled)" : ""}` : id;
+  };
+  const chain = (Array.isArray(config.defaultChain) ? config.defaultChain : []).filter((id) => ids.includes(id));
+  const policies = config.agentPolicies && typeof config.agentPolicies === "object" ? config.agentPolicies : {};
+  const overrides = Object.entries(policies).filter(([, p]) => p.chain?.length || p.preferredProvider);
+  const agentName = (id: string) => agents.find((a) => a.agentId === id)?.name ?? `Unknown agent ${id.slice(0, 8)}`;
+  const rules: TaskRuleInput[] = (Array.isArray(config.taskRules) ? config.taskRules : []).filter(hasPreference).map((r) => ({ match: r.match, preferProviders: r.preferProviders ?? [] }));
+
+  const apply = (fn: () => string) => {
+    setError(null);
+    try {
+      onChange(fn());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update the configuration.");
+    }
+  };
+  const setOverride = (agentId: string, override: AgentOverride | null) => apply(() => setAgentOverride(text, agentId, override));
+  const current = (agentId: string): AgentOverride => {
+    const p = policies[agentId] ?? {};
+    return { chain: p.chain, preferredProvider: p.preferredProvider, preferredModel: p.preferredModel };
+  };
+
+  return (
+    <div className="sr-card">
+      <strong>Priorities</strong>
+      <p className="sr-muted">Drag or use the arrows to set the order; untick to leave a CLI out. Changes go into the configuration below. Click <strong>Save configuration</strong> to apply.</p>
+      {error && <p className="sr-error" role="alert">{error}</p>}
+
+      <h4 className="sr-h">CLI order for all agents</h4>
+      <OrderList all={ids} selected={chain} label={label} onChange={(next) => apply(() => setDefaultChain(text, next))} />
+
+      <h4 className="sr-h">Agent overrides</h4>
+      <p className="sr-muted">An agent with an override uses its own CLI order instead of the one above. "Return to" is the CLI and model the agent moves back to once it is available again.</p>
+      {overrides.length === 0 && <p className="sr-muted">No overrides.</p>}
+      {overrides.map(([agentId]) => {
+        const o = current(agentId);
+        const preferred = providers.find((p) => p.id === o.preferredProvider);
+        return (
+          <fieldset key={agentId} className="sr-models">
+            <legend>{agentName(agentId)}</legend>
+            <OrderList all={ids} selected={o.chain ?? []} label={label} onChange={(next) => setOverride(agentId, { ...o, chain: next })} />
+            <div className="sr-actions">
+              <label>Return to{" "}
+                <select value={o.preferredProvider ?? ""} onChange={(e) => setOverride(agentId, { ...o, preferredProvider: e.target.value || undefined, preferredModel: undefined })}>
+                  <option value="">automatic (where it started)</option>
+                  {ids.map((id) => <option key={id} value={id}>{label(id)}</option>)}
+                </select>
+              </label>
+              {preferred && (
+                <label>model{" "}
+                  <select value={o.preferredModel ?? ""} onChange={(e) => setOverride(agentId, { ...o, preferredModel: e.target.value || undefined })}>
+                    <option value="">first in list</option>
+                    {(preferred.models ?? []).map((m) => <option key={m} value={m}>{m}</option>)}
+                  </select>
+                </label>
+              )}
+              <button className="sr-btn" onClick={() => setOverride(agentId, null)}>Remove override</button>
+            </div>
+          </fieldset>
+        );
+      })}
+      <div className="sr-actions">
+        <select aria-label="Agent for a new override" value={newAgent} onChange={(e) => setNewAgent(e.target.value)}>
+          <option value="">Choose an agent…</option>
+          {agents.filter((a) => !overrides.some(([id]) => id === a.agentId)).sort((a, b) => a.name.localeCompare(b.name)).map((a) => <option key={a.agentId} value={a.agentId}>{a.name}</option>)}
+        </select>
+        <button className="sr-btn" disabled={!newAgent} onClick={() => { setOverride(newAgent, { chain: chain.length ? chain : ids }); setNewAgent(""); }}>Add override</button>
+      </div>
+
+      <h4 className="sr-h">Task rules</h4>
+      <p className="sr-muted">When a task's title or labels contain the keyword, the ticked CLIs are tried first, in this order.</p>
+      {rules.map((rule, i) => (
+        <fieldset key={i} className="sr-models">
+          <legend>
+            <input aria-label="Keyword" value={rule.match} placeholder="keyword" onChange={(e) => apply(() => setTaskRules(text, rules.map((r, j) => (j === i ? { ...r, match: e.target.value } : r))))} />
+          </legend>
+          <OrderList all={ids} selected={rule.preferProviders} label={label} onChange={(next) => apply(() => setTaskRules(text, rules.map((r, j) => (j === i ? { ...r, preferProviders: next } : r))))} />
+          <button className="sr-btn" onClick={() => apply(() => setTaskRules(text, rules.filter((_, j) => j !== i)))}>Remove rule</button>
+        </fieldset>
+      ))}
+      <button className="sr-btn" onClick={() => apply(() => setTaskRules(text, [...rules, { match: `keyword ${rules.length + 1}`, preferProviders: chain.slice(0, 1) }]))}>Add task rule</button>
     </div>
   );
 }

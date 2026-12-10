@@ -92,3 +92,14 @@ After ordering, every candidate is checked for exclusion (the failed provider), 
 ## Paid API
 
 Disabled by default. When enabled, the daily, monthly, per-agent and per-task limits must all be greater than zero. Otherwise every paid request is refused (`not_enforceable`). Reservations are atomic, and notifications are emitted at `warnPercent`. Switching never targets a paid provider in this version. The reservation API is in place for the Phase 2 paid backend.
+
+## Priorities editor
+
+The **Priorities** section on the Settings tab edits the same settings without writing JSON:
+
+- **CLI order for all agents** sets `defaultChain`. Unticked providers are left out of the fallback order.
+- **Agent overrides** set `agentPolicies.<agent id>.chain`, `preferredProvider` and `preferredModel`. The agent is picked by name. Removing an override keeps other policy keys such as `requires`.
+- **Task rules** set `taskRules[].match` and `preferProviders`. Rules that only set `requires` are kept but not shown.
+
+Changes apply only after **Save configuration**.
+

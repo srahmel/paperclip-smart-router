@@ -49,7 +49,7 @@ The install runs `migrations/001_routing_events.sql` in the namespace `plugin_sm
    ```
 
 3. On the Smart Router **Settings** tab, set `"mode": "auto"` and save. Check that each provider's `models` list is in the fallback order you want.
-4. The Agents tab shows "Automatic switching is on". If the key cannot be used, the notice turns red and names the reason; switching then waits.
+4. Within a minute the Agents tab shows "Automatic switching is on … API key works". The worker checks the key every ten minutes with one read-only call. If Paperclip rejects it, the notice turns red; the key must be a Paperclip board API key, not an OpenAI, Anthropic or other provider key. Switching waits until the key works.
 
 Key rotation: run the script again before the key expires; it binds the new secret. Revoke the old key with `pnpm paperclipai token board revoke <keyId>` (`token board list` shows the ids). To stop automatic switching, set `"mode": "assist"` or remove the key from the plugin settings.
 

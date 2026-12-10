@@ -173,6 +173,36 @@ const plugin = definePlugin({
       }
     };
 
+    const KEY_CHECK_INTERVAL_MS = 10 * 60_000;
+    const keyChecks = new Map<string, number>();
+    /**
+     * Checks the API key with one read-only call (an agent's configuration),
+     * at most every ten minutes, so a missing or wrong key shows on the page
+     * before the first limit is reached rather than when a switch fails.
+     */
+    const checkKey = async (companyId: string, agents: AgentSnapshot[]) => {
+      const last = keyChecks.get(companyId) ?? 0;
+      if (Date.now() - last < KEY_CHECK_INTERVAL_MS || !agents.length) return;
+      keyChecks.set(companyId, Date.now());
+      const access = await hostApi(companyId);
+      if ("error" in access) {
+        service.autoStatus = { ready: false, detail: access.error };
+        return;
+      }
+      try {
+        await access.api.configurationRevision(agents[0].id);
+        service.autoStatus = { ready: true, detail: `API key works (checked ${new Date().toISOString().slice(11, 16)} UTC).` };
+      } catch (err) {
+        const status = err instanceof HostApiError ? err.status : 0;
+        service.autoStatus = {
+          ready: false,
+          detail: status === 401 || status === 403
+            ? `Paperclip rejected the API key (HTTP ${status}). It must be a Paperclip board API key (created with scripts/enable-auto-switch.ps1), not an OpenAI, Anthropic or other provider key.`
+            : `The API key could not be checked: ${err instanceof Error ? redactText(err.message, 200) : "error"}`,
+        };
+      }
+    };
+
     const sweeps = new Map<string, Promise<void>>();
     /** Applies pending automatic switches for a company; one sweep at a time per company. */
     const sweep = (companyId: string): Promise<void> => {
@@ -181,7 +211,10 @@ const plugin = definePlugin({
         if ((await service.config()).mode !== "auto") return;
         const agents = (await ctx.agents.list({ companyId, limit: 500 })).map(toSnapshot).filter((a): a is AgentSnapshot => a !== null);
         const actions = await service.autoActions(companyId, agents);
-        if (!actions.length) return;
+        if (!actions.length) {
+          await checkKey(companyId, agents);
+          return;
+        }
         const access = await hostApi(companyId);
         if ("error" in access) {
           service.autoStatus = { ready: false, detail: access.error };

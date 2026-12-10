@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.0 – 2026-12-11
+
+- Added a **Priorities** editor on the Settings tab:
+  - Drag or use arrows to order the CLIs.
+  - Add per-agent overrides, picking the agent by name, with its own CLI order and the CLI and model to return to.
+  - Edit task rules that prefer CLIs by keyword.
+  - Changes go into the configuration editor and apply on save. Capability requirements in existing policies and rules are kept.
+- In automatic mode the worker now checks the API key every ten minutes with one read-only call. The Agents tab shows whether the key works, or that Paperclip rejected it, before the first limit is reached.
+
 ## 0.3.0 – 2026-12-11
 
 - Added **CLIs on this Paperclip** on the Providers tab. It shows which agent CLIs Paperclip supports and has enabled, each CLI's model count, and Paperclip's quick login check, which runs no command and sends no model request.
