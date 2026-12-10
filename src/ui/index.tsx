@@ -1,6 +1,7 @@
 import { useHostContext, useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
 import { useEffect, useState } from "react";
-import { adapterModels, configurationRevision, latestRevisionId, patchAdapter, rollback, wake } from "./api.ts";
+import { adapterList, adapterModels, loginSignal, testEnvironment, configurationRevision, latestRevisionId, patchAdapter, rollback, wake } from "./api.ts";
+import { isLocalCli, trustedLoginSignal, parseAdapterList, parseLoginSignal, summarizeEnvironmentTest, type AdapterInfo, type CliTestSummary, type LoginSignal } from "../core/cli.ts";
 import { detectable, modelRows, moveUp, parseModelListing, toggleModel, withProviderModels } from "../core/models.ts";
 import styles from "./ui.css";
 
@@ -302,6 +303,7 @@ function Providers({ data, onChanged }: { data: Overview; onChanged: () => void 
           </tbody>
         </table>
       </div>
+      <CliPanel providers={data.providers} onChanged={onChanged} />
       <p className="sr-muted">
         Quota and reset times come only from what the provider CLI reported to Paperclip. The router sends no probe requests, so unknown values stay unknown.
         Paid API fallback: {data.budget.enabled ? `enabled, $${data.budget.spentTodayUsd.toFixed(2)} of $${data.budget.dailyLimitUsd} today` : "disabled"}.
@@ -491,6 +493,116 @@ function ModelDetector({ text, onChange }: { text: string; onChange: (text: stri
           </fieldset>
         );
       })}
+    </div>
+  );
+}
+
+/**
+ * Which CLIs Paperclip supports here, whether each is signed in, and an
+ * on-demand full test. The login check reads local state only; the full test
+ * sends one small request and therefore runs only on click.
+ */
+function CliPanel({ providers, onChanged }: { providers: Provider[]; onChanged: () => void }) {
+  const { companyId } = useHostContext();
+  const recordLogin = usePluginAction("record-cli-login");
+  const [adapters, setAdapters] = useState<AdapterInfo[] | null>(null);
+  const [logins, setLogins] = useState<Record<string, LoginSignal>>({});
+  const [tests, setTests] = useState<Record<string, CliTestSummary | { error: string } | "running">>({});
+  const [error, setError] = useState<string | null>(null);
+  const routerTypes = [...new Set(providers.filter((p) => !p.paid && p.adapterType !== "http").map((p) => p.adapterType))];
+
+  async function check() {
+    if (!companyId) return;
+    setError(null);
+    try {
+      const list = parseAdapterList(await adapterList(companyId)).filter((a) => isLocalCli(a.type));
+      setAdapters(list);
+      const next: Record<string, LoginSignal> = {};
+      for (const type of routerTypes) {
+        next[type] = parseLoginSignal(await loginSignal(companyId, type).catch(() => null));
+        // Feed the result to the router so a CLI without a login is not chosen as a fallback.
+        await recordLogin({ adapterType: type, signal: trustedLoginSignal(type, next[type]) });
+      }
+      setLogins(next);
+      onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Check failed");
+    }
+  }
+
+  useEffect(() => {
+    void check();
+    // Runs once per visit; the checks are local reads only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [companyId]);
+
+  async function fullTest(type: string) {
+    if (!companyId) return;
+    if (!window.confirm(`Run Paperclip's full test for ${type}? It sends one small request to the provider, which counts toward its usage.`)) return;
+    setTests((t) => ({ ...t, [type]: "running" }));
+    try {
+      const summary = summarizeEnvironmentTest(await testEnvironment(companyId, type));
+      setTests((t) => ({ ...t, [type]: summary }));
+      if (summary.signedIn !== null) {
+        await recordLogin({ adapterType: type, signal: summary.signedIn ? "present" : "absent" });
+        onChanged();
+      }
+    } catch (err) {
+      setTests((t) => ({ ...t, [type]: { error: err instanceof Error ? err.message : "Test failed" } }));
+    }
+  }
+
+  const yesNo = (v: boolean | null) => (v === null ? "unknown" : v ? "yes" : "no");
+  const loginText = { present: "signed in", absent: "not signed in", unknown: "unknown" } as const;
+  const others = (adapters ?? []).filter((a) => !routerTypes.includes(a.type) && !a.disabled);
+
+  return (
+    <div className="sr-card">
+      <div className="sr-actions">
+        <strong>CLIs on this Paperclip</strong>
+        <button className="sr-btn" onClick={check}>Check again</button>
+      </div>
+      {error && <p className="sr-error" role="alert">{error}</p>}
+      <div className="sr-table-wrap">
+        <table>
+          <thead>
+            <tr><th>CLI</th><th>In Paperclip</th><th>Login</th><th>Full test</th><th /></tr>
+          </thead>
+          <tbody>
+            {routerTypes.map((type) => {
+              const info = adapters?.find((a) => a.type === type);
+              const test = tests[type];
+              return (
+                <tr key={type}>
+                  <td>{type}<div className="sr-muted">{providers.filter((p) => p.adapterType === type).map((p) => p.displayName).join(", ")}</div></td>
+                  <td>{!adapters ? "…" : !info ? "not available" : info.disabled ? "disabled" : `available · ${info.modelsCount} models`}</td>
+                  <td>{!logins[type] ? "…" : trustedLoginSignal(type, logins[type]) === logins[type]
+                    ? <span className={logins[type] === "absent" ? "sr-pill sr-bad" : ""}>{loginText[logins[type]]}</span>
+                    : <span className="sr-muted">no login stored in Paperclip; CLI login on this host not checked (use Full test)</span>}</td>
+                  <td>
+                    {test === "running" ? "running…" : !test ? <span className="sr-muted">not run</span> : "error" in test ? <span className="sr-error">{test.error}</span> : (
+                      <>
+                        installed: {yesNo(test.installed)} · signed in: {yesNo(test.signedIn)} · replied: {yesNo(test.replied)}{test.usageLimited ? " · usage limit reached" : ""}
+                        {test.notes.map((n, i) => <div key={i} className="sr-muted">{n}</div>)}
+                      </>
+                    )}
+                  </td>
+                  <td><button className="sr-btn" disabled={test === "running" || !info || info.disabled} onClick={() => fullTest(type)}>Full test</button></td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <p className="sr-muted">
+        The login check reads Paperclip's local login state and sends nothing to a provider ("unknown" means Paperclip has no quick check for that CLI).
+        A CLI without a login is not used as a fallback until a login is found again or a run succeeds on it. <strong>Full test</strong> sends one small request.
+      </p>
+      {others.length > 0 && (
+        <p className="sr-muted">
+          Also supported by Paperclip, not used by the router: {others.map((a) => a.type).join(", ")}. Add one as a provider in Settings to use it as a fallback.
+        </p>
+      )}
     </div>
   );
 }

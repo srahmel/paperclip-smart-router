@@ -151,6 +151,39 @@ export class RouterService {
     });
   }
 
+  /**
+   * Applies Paperclip's login signal for a CLI. "absent" blocks every
+   * subscription provider on that adapter until a login is found again;
+   * "present" only lifts a block this signal set, because a login file says
+   * nothing about quota or validity.
+   */
+  async recordCliLogin(adapterType: string, signal: "present" | "absent" | "unknown", actorUserId: string | null): Promise<string[]> {
+    return this.mutex.run(async () => {
+      const { config, state } = await this.load();
+      const changed: string[] = [];
+      for (const provider of config.providers.filter((p) => p.adapterType === adapterType && p.authType === "cli_subscription" && !p.configIncludes)) {
+        const profile = profileState(state, provider.subscriptionProfile);
+        const before = profile.auth;
+        if (signal === "absent" && before !== "missing") profile.auth = "missing";
+        else if (signal === "present" && before === "missing") profile.auth = "unknown";
+        else continue;
+        profile.updatedAt = this.now().toISOString();
+        changed.push(provider.id);
+        await this.emit({
+          type: "cli_login_checked",
+          companyId: null,
+          agentId: null,
+          providerId: provider.id,
+          runId: null,
+          summary: signal === "absent" ? `${provider.displayName}: no login found on this host; not used as a fallback` : `${provider.displayName}: login found again`,
+          detail: { adapterType, signal, actorUserId },
+        });
+      }
+      if (changed.length) await this.deps.store.set(KEYS.state, state);
+      return changed;
+    });
+  }
+
   // --------------------------------------------------------------- run events
 
   private agentState(state: RouterState, agentId: string, companyId: string): AgentRoutingState {

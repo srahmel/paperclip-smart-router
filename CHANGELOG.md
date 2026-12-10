@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0 – 2026-12-11
+
+- Added **CLIs on this Paperclip** on the Providers tab. It shows which agent CLIs Paperclip supports and has enabled, each CLI's model count, and Paperclip's quick login check, which runs no command and sends no model request.
+- A CLI whose login is missing on this host is no longer chosen as a fallback. The block lifts when a login is found again or a run succeeds. Only checks that read the host CLI login can set it: today that is Codex. For Claude, Paperclip checks only a login stored in Paperclip, so the panel says the host login was not checked.
+- Added **Full test** per CLI. It runs Paperclip's environment test, which sends one small request, and only after the operator confirms.
+- Lists CLIs that Paperclip supports but the router does not use yet.
+
 ## 0.2.1 – 2026-12-11
 
 - Added **Detect models** on the Settings tab. It reads the models Paperclip reports for each CLI and lets the operator tick and order the models the router may use. Changes go into the configuration editor and apply on save.

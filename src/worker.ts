@@ -381,6 +381,11 @@ const plugin = definePlugin({
       });
       return record;
     });
+    action("record-cli-login", async (params, { actor }) => {
+      const userId = requireUser(actor);
+      const signal = params.signal === "present" || params.signal === "absent" ? params.signal : "unknown";
+      return { changed: await service.recordCliLogin(str(params, "adapterType", /^[a-z0-9_]{1,64}$/), signal, userId) };
+    });
     action("ledger-resolve", async (params, { actor, companyId }) => {
       const userId = requireUser(actor);
       if (!companyId) throw new Error("Company scope required.");

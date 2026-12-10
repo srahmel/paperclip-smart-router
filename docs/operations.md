@@ -87,3 +87,14 @@ Do this only after the security review and with approval for one non-critical ag
 4. Remove the policy entry and roll the agent back to its previous configuration revision in Paperclip. Confirm the configuration matches the revision from before the test.
 
 Disabling a provider only removes it from fallback selection. Agents that already run on it keep running and are not offered a failover.
+
+## Check which CLIs are available
+
+Open the **Providers** tab. **CLIs on this Paperclip** lists each CLI the router uses with:
+
+- **In Paperclip**: whether Paperclip supports and has enabled the agent type, and how many models it reports.
+- **Login**: Paperclip's quick login check. It reads local state only. For Codex it reads the CLI login on this host; a missing login there stops the router from choosing Codex as a fallback. For Claude, Paperclip checks only a login stored in Paperclip, so a missing one does not block Claude.
+- **Full test**: Paperclip's environment test. It checks the command, the login and sends one small request, so it runs only after you confirm. A failed login there also blocks the CLI as a fallback.
+
+To install another CLI such as Gemini, install and sign in to it on the Paperclip host, then run **Full test** and enable its provider in Settings.
+

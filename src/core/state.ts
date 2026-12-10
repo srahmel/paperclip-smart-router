@@ -248,6 +248,7 @@ export function expireCooldowns(config: RouterConfig, state: RouterState, now: D
 export type Unavailability =
   | { reason: "disabled" }
   | { reason: "auth_expired" }
+  | { reason: "not_signed_in" }
   | { reason: "quota_cooldown"; until: string; resetKnown: boolean }
   | { reason: "circuit_open"; until: string }
   | { reason: "model_unavailable"; until: string }
@@ -281,6 +282,7 @@ export function providerBlock(state: RouterState, provider: ProviderConfig, now:
   const profile = state.profiles[provider.subscriptionProfile];
   const p = state.providers[provider.id];
   if (profile?.auth === "expired") return { reason: "auth_expired" };
+  if (profile?.auth === "missing") return { reason: "not_signed_in" };
   if (profile?.cooldownUntil && Date.parse(profile.cooldownUntil) > t) {
     return { reason: "quota_cooldown", until: profile.cooldownUntil, resetKnown: profile.cooldownSource === "provider" };
   }
@@ -311,6 +313,8 @@ export function describeBlock(blocked: Unavailability): string {
     case "model_unavailable":
     case "all_models_limited":
       return `${blocked.reason.replaceAll("_", " ")} until ${blocked.until}`;
+    case "not_signed_in":
+      return "not signed in on this host";
     default:
       return blocked.reason.replaceAll("_", " ");
   }

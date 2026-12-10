@@ -69,3 +69,18 @@ export async function wake(agentId: string, reason: string) {
 export async function adapterModels(companyId: string, adapterType: string): Promise<unknown> {
   return request<unknown>("GET", "/companies/" + encodeURIComponent(companyId) + "/adapters/" + encodeURIComponent(adapterType) + "/models");
 }
+
+/** Agent types Paperclip supports on this instance. */
+export async function adapterList(companyId: string): Promise<unknown> {
+  return request<unknown>("GET", "/adapters?companyId=" + encodeURIComponent(companyId));
+}
+
+/** Paperclip's login check for a CLI: reads local login state only, never runs a command or a model request. */
+export async function loginSignal(companyId: string, adapterType: string): Promise<unknown> {
+  return request<unknown>("GET", "/companies/" + encodeURIComponent(companyId) + "/adapters/" + encodeURIComponent(adapterType) + "/auth-signal");
+}
+
+/** Paperclip's full environment test. It sends one small request to the provider. */
+export async function testEnvironment(companyId: string, adapterType: string): Promise<unknown> {
+  return request<unknown>("POST", "/companies/" + encodeURIComponent(companyId) + "/adapters/" + encodeURIComponent(adapterType) + "/test-environment", { adapterConfig: {} });
+}

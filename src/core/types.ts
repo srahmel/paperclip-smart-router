@@ -150,7 +150,8 @@ export interface FailureClassification {
 }
 
 export type QuotaStatus = "available" | "exhausted" | "rate_limited" | "unknown";
-export type AuthStatus = "ok" | "expired" | "unknown";
+/** "missing": Paperclip found no login for the CLI on this host. */
+export type AuthStatus = "ok" | "expired" | "missing" | "unknown";
 export type HealthStatus = "healthy" | "degraded" | "unavailable" | "unknown";
 
 export interface ModelLimit {
@@ -259,6 +260,7 @@ export interface RoutingEvent {
     | "ledger_reconcile"
     | "config_changed"
     | "auto_switch_skipped"
+    | "cli_login_checked"
     | "provider_reset";
   companyId: string | null;
   agentId: string | null;
