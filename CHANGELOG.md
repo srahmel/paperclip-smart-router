@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1 – 2026-12-10
+
+- Fixed: a provider that is disabled for fallback selection (such as the default local Ollama entry) no longer triggers failover recommendations for agents that deliberately run on it.
+
 ## 0.1.0 – 2026-12-10
 
 First MVP release.

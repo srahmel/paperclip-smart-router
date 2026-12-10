@@ -297,4 +297,13 @@ describe("acceptance", () => {
     await service.ledgerResolve(open[0].scopeKey, "done", COMPANY, "user-1");
     assert.equal((await service.ledgerBegin({ ...base, runId: "r3" })).decision, "already_completed");
   });
+
+  it("does not fail over agents that deliberately run on a provider disabled for selection", async () => {
+    const { service } = await makeService();
+    const local = { id: agentId(5), companyId: COMPANY, name: "Local", adapterType: "codex_local", adapterConfig: { model: "qwen3:14b", extraArgs: ["-c", "model_provider=pc_ollama"] } };
+    const ov = await service.overview(COMPANY, [local]);
+    assert.equal(ov.agents[0].currentProviderId, "ollama");
+    assert.equal(ov.agents[0].currentBlocked, null);
+    assert.equal(ov.agents[0].recommendation, null);
+  });
 });

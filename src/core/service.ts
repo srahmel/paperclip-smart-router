@@ -373,7 +373,10 @@ export class RouterService {
     const hold = this.switchHold(config, a, now);
     let recommendation: { kind: "failover" | "restore"; providerId: string; reason: string } | null = null;
     let decision: RoutingDecision | null = null;
-    const currentBlocked = current ? unavailability(state, current, now) : null;
+    // "Disabled" only removes a provider from fallback selection. An agent that
+    // deliberately runs on it (e.g. a local model) is not failed over for that reason.
+    const blockedNow = current ? unavailability(state, current, now) : null;
+    const currentBlocked = blockedNow?.reason === "disabled" ? null : blockedNow;
     if (current && currentBlocked) {
       decision = decide({ config, state, budget, agentId: agent.id, now, exclude: [current.id] });
       if (decision.selected) recommendation = { kind: "failover", providerId: decision.selected, reason: `${current.displayName}: ${currentBlocked.reason.replace("_", " ")}` };

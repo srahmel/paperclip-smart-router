@@ -67,6 +67,8 @@ The install runs `migrations/001_routing_events.sql` in the namespace `plugin_sm
 Do this only after the security review and with approval for one non-critical agent:
 
 1. Pick an idle agent with an approved fallback.
-2. On the Providers tab, disable that agent's current provider. This simulates unavailability without using up any quota. The agent row shows a failover recommendation.
-3. Click **Switch**, verify the new configuration revision in Paperclip, and run one manual heartbeat.
-4. Re-enable the provider and click **Restore**. Verify the configuration matches the pre-switch revision.
+2. In Settings, add an `agentPolicies` entry for that agent with `"preferredProvider"` set to the approved fallback. No quota is consumed and no outage needs to be simulated. The agent row shows a **Restore** recommendation to that provider.
+3. Click it. Verify the new configuration revision in Paperclip, then run one manual heartbeat.
+4. Remove the policy entry and roll the agent back to its previous configuration revision in Paperclip. Confirm the configuration matches the revision from before the test.
+
+Disabling a provider only removes it from fallback selection. Agents that already run on it keep running and are not offered a failover.
