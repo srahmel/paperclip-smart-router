@@ -30,7 +30,7 @@ Autonomous Paperclip agents run on local CLI adapters (`codex_local`, `claude_lo
 | Upgrade compatibility | High | Low | High | Low | Unknown (experimental) |
 | Subscription utilization | High (all CLIs) | High, but at the cost of ToS violations | High + optional paid overflow | High | Limited to supported pool members |
 | Agent continuity | Same agent record, grants and tools | Separate identity layer | Same | Loses connector tools | Same |
-| Automation | **Operator-confirmed only** (no plugin write API) | Automatic | Operator-confirmed | Automatic | Automatic |
+| Automation | Operator-confirmed; automatic with a stored board key (see amendment) | Automatic | Operator-confirmed | Automatic | Automatic |
 | Vendor/project dependency | Paperclip only | Single-maintainer project | Paperclip, optional LiteLLM | Paperclip internals | Paperclip experimental API |
 
 ## Decision
@@ -52,6 +52,18 @@ Requirement P0 "automatically switch providers" cannot be met without either (a)
 3. **Pre-provisioned fallback agents.** Reassign the issue to a twin agent on another provider. Rejected: it changes agent identity, grants and audit trail.
 
 Until 1 or 2 is decided, failover is detect → recommend → one-click apply.
+
+## Amendment (2026-12-10): automatic switching via a stored board key
+
+The owner decided to require fully automatic switching, between models of the same CLI as well as between CLIs, and chose alternative 2 as an interim measure while alternative 1 is proposed upstream.
+
+- New mode `auto`. The worker applies failover and restore itself. `assist` and `observe` keep their meaning.
+- The key is a dedicated, expiring board API key, stored as a Paperclip-managed secret and bound to the plugin through a `secret-ref` setting (`secrets.read-ref`). It is resolved per operation and never cached, logged or shown.
+- The worker calls only `GET /api/agents/:id/configuration`, `GET /api/agents/:id/config-revisions`, `PATCH /api/agents/:id` (only `adapterType` plus the allow-listed overlay, with `expectedConfigurationRevision`), `POST …/config-revisions/:id/rollback` and `POST /api/agents/:id/wakeup` (exact failed-run retry). Only loopback addresses are accepted.
+- Paperclip board keys cannot be scoped, so the key carries the creating user's rights. This is the main residual risk; see [security](../security.md).
+- Limits are tracked per model where `modelFailover` is on. A quota error is charged to the model that reported it; the agent moves to the next model of the same CLI, then to the next CLI. If the provider's limit was in fact account-wide, the next model fails the same way and is charged too. No quota scope is assumed.
+- Restore returns to where the first failover started (the "home" target), by exact rollback to the recorded revision, but only when the agent's configuration was not changed since the router's own switch. Otherwise automatic restore stops for that agent and an event explains why.
+- The key is removed again once the upstream capability ships ([proposal](../upstream-agents-adapter-capability.md)).
 
 ## Consequences
 

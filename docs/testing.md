@@ -5,7 +5,7 @@ pnpm install
 pnpm verify   # typecheck, tests, build
 ```
 
-Tests use Node's built-in runner with native TypeScript type stripping (Node ≥ 24.11). They never contact a provider. Quota, authentication and outage failures are simulated with the error codes the installed Paperclip adapters emit. A controllable clock covers cooldowns and resets.
+The 22 acceptance scenarios run with `modelFailover` off, so each subscription is one quota pool as the scenarios describe; `tests/auto.test.ts` covers model-level failover. Tests use Node's built-in runner with native TypeScript type stripping (Node ≥ 24.11). They never contact a provider. Quota, authentication and outage failures are simulated with the error codes the installed Paperclip adapters emit. A controllable clock covers cooldowns and resets.
 
 ## Suites
 
@@ -13,7 +13,8 @@ Tests use Node's built-in runner with native TypeScript type stripping (Node ≥
 | --- | --- |
 | `tests/acceptance.test.ts` | The 22 acceptance scenarios against the routing service |
 | `tests/classify.test.ts` | Real adapter error codes (`codex_local`, `claude_local`, `gemini_local`); reset handling |
-| `tests/plugin.test.ts` | Worker with the official `@paperclipai/plugin-sdk/testing` harness: capabilities, events → recommendation, activity and audit row, board-only actions, configuration validation, agent ledger tools with cross-agent protection, handler fault isolation |
+| `tests/plugin.test.ts` | Worker with the official `@paperclipai/plugin-sdk/testing` harness: capabilities, events → recommendation, activity and audit row, board-only actions, configuration validation, agent ledger tools with cross-agent protection, handler fault isolation, automatic switch end to end against a mocked Paperclip API (PATCH body, bearer header, exact failed-run retry, no key in any output), auto mode without a key |
+| `tests/auto.test.ts` | Model-level limits and model-then-CLI order, provider-reported versus unknown resets, home target and exact restore after a chain of failovers, proactive switching of idle agents on a shared limit, active-run protection, hourly cap, manual-edit protection, configuration validation, loopback-only API client |
 
 ## Acceptance matrix
 
@@ -44,9 +45,9 @@ Tests use Node's built-in runner with native TypeScript type stripping (Node ≥
 
 ## Results (2026-12-10, Windows, Node 26.13)
 
-`pnpm verify`: typecheck clean; 30 tests, 30 passed, 0 failed; build produced `dist/manifest.js`, `dist/worker.js`, `dist/ui/index.js`.
+`pnpm verify`: typecheck clean; 47 tests, 47 passed, 0 failed; build produced `dist/manifest.js`, `dist/worker.js`, `dist/ui/index.js`.
 
 ## Not covered by automated tests
 
-- The browser switch flow against a live Paperclip API (revision PATCH, rollback, wake). It is covered by the controlled live smoke test in [operations](operations.md), which needs an approved agent.
+- The switch flow against a live Paperclip API (revision PATCH, rollback, failed-run retry). The worker test uses a mocked API; the live check is the controlled smoke test in [operations](operations.md).
 - Real provider quota exhaustion. Intentionally not tested: no subscription is exhausted on purpose.

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0 – 2026-12-10
+
+- Added automatic switching (`"mode": "auto"`). When a model or CLI reaches a limit, idle agents move to the next target without an operator click, and the interrupted run is retried on the new model. Agents return to their original model and CLI once the limit resets, by exact rollback to the recorded configuration revision.
+- Added model-level failover. Limits are tracked per model where `modelFailover` is on, and an agent moves to the next model of the same CLI before another CLI. Codex now lists `gpt-6.2-sol` and `gpt-5.6-sol`.
+- Agents that share a limited subscription are moved proactively, before their own next run fails.
+- Automatic mode uses a dedicated, expiring board API key stored as a Paperclip secret (`scripts/enable-auto-switch.ps1`). New capabilities: `secrets.read-ref`, `companies.read`. Without a key, switching stays manual.
+- Anti-flapping now caps all switches per hour (default 4) and delays only restores by the minimum interval, so an agent on a limited model is never left waiting.
+- The maintenance job runs every minute.
+
 ## 0.1.1 – 2026-12-10
 
 - Fixed: a provider that is disabled for fallback selection (such as the default local Ollama entry) no longer triggers failover recommendations for agents that deliberately run on it.

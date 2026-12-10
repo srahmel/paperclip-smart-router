@@ -25,7 +25,7 @@ pnpm paperclipai plugin inspect srahmel.smart-router --api-base http://127.0.0.1
 
 Run the `paperclipai` commands from the Paperclip checkout. When the work is done, revoke the temporary CLI credential (`paperclipai auth logout`, then revoke the key under **Settings**).
 
-The install runs `migrations/001_routing_events.sql` in the namespace `plugin_smart_router_2f4b9d9bf8`. The plugin then starts in **assist** mode with the default provider registry. Nothing changes until an operator clicks a switch.
+The install runs `migrations/001_routing_events.sql` in the namespace `plugin_smart_router_2f4b9d9bf8`. The plugin then starts in **assist** mode with the default provider registry. Nothing changes until an operator clicks a switch or enables automatic mode.
 
 ### Post-install checks
 
@@ -34,10 +34,25 @@ The install runs `migrations/001_routing_events.sql` in the namespace `plugin_sm
 3. The Agents tab lists the company's agents with their current provider.
 4. Review the configuration, especially `defaultRequires` and per-agent policies, before using the Switch button.
 
+## Enable automatic switching
+
+1. Keep the Paperclip CLI signed in as an instance admin (see above).
+2. From the Paperclip checkout, run the setup script. It creates a dedicated board API key (expiring after 90 days by default), stores it as a Paperclip secret and binds it to the plugin. The key is never printed.
+
+   ```powershell
+   & "C:\path\to\paperclip-smart-router\scripts\enable-auto-switch.ps1" -TtlDays 90
+   ```
+
+3. On the Smart Router **Settings** tab, set `"mode": "auto"` and save. Check that each provider's `models` list is in the fallback order you want.
+4. The Agents tab shows "Automatic switching is on". If the key cannot be used, the notice turns red and names the reason; switching then waits.
+
+Key rotation: run the script again before the key expires; it binds the new secret. Revoke the old key with `pnpm paperclipai token board revoke <keyId>` (`token board list` shows the ids). To stop automatic switching, set `"mode": "assist"` or remove the key from the plugin settings.
+
 ## Day-to-day use
 
-- **Recommendation shown**: open the Agents tab and read the reason and warnings, then click **Switch**. Optionally wake the agent so the interrupted task continues right away. The manual wake also skips Paperclip's per-agent wait for the old provider's reset.
-- **Provider back**: after the cooldown expires (checked every 5 minutes), idle agents get a **Restore** recommendation. Restore rolls back to the configuration revision recorded before the failover.
+- **Auto mode**: nothing to do. Each automatic switch appears in the agent's Paperclip activity, in the Activity tab and as a new configuration revision. If an agent's configuration was edited after an automatic switch, the router does not restore it automatically; use **Restore** or edit the agent.
+- **Recommendation shown (assist mode)**: open the Agents tab and read the reason and warnings, then click **Switch**. Optionally wake the agent so the interrupted task continues right away. The manual wake also skips Paperclip's per-agent wait for the old provider's reset.
+- **Provider back**: after the cooldown expires (checked every minute), idle agents get a **Restore** recommendation. Restore rolls back to the configuration revision recorded before the failover.
 - **Login expired**: sign the CLI in again on the host with its own supported login command, then click **Mark fixed** for that provider.
 - **Action ledger**: when a task is blocked for reconciliation, check the target system and choose **It happened** or **Safe to retry**, then unblock the task in Paperclip.
 

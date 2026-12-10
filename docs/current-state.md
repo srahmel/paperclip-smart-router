@@ -50,7 +50,7 @@ Discovery date: 2026-12-10. This public document describes the Paperclip platfor
 | --- | --- | --- |
 | Provider registry with health, quota and cooldown | Missing | Plugin state |
 | Failover chains, strategies and capability matching | Missing | Plugin routing core |
-| Automatic switching | No plugin write access to agent configuration | Operator-confirmed switch; upstream proposal ([ADR 001](adr/001-routing-architecture.md)) |
+| Automatic switching | No plugin write access to agent configuration | Auto mode with a stored board key; operator-confirmed otherwise; upstream proposal ([ADR 001](adr/001-routing-architecture.md)) |
 | Shared quota across agents | Core is per agent | Per subscription profile in plugin state |
 | Recovery and switch-back | Missing | Cooldown expiry job plus restore recommendation for idle agents |
 | Duplicate side-effect protection | Missing | Action ledger tools with reconciliation |

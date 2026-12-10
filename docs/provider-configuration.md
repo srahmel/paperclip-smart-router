@@ -7,7 +7,7 @@ The configuration is edited on the Smart Router page (**Settings** tab) and stor
 ```jsonc
 {
   "schemaVersion": 1,
-  "mode": "assist",                  // "observe": recommendations only; "assist": operator can apply switches
+  "mode": "assist",                  // "observe": recommendations only; "assist": operator confirms switches; "auto": switches automatically (needs the API key, see operations)
   "defaultStrategy": "subscription_first",
   "defaultChain": ["codex", "claude", "gemini", "ollama", "paid_api"],
   "defaultRequires": ["tools", "connector_tools"],
@@ -17,7 +17,8 @@ The configuration is edited on the Smart Router page (**Settings** tab) and stor
       "strategy": "fixed_priority",   // any strategy below
       "chain": ["claude", "codex"],
       "requires": ["tools", "images"],
-      "preferredProvider": "claude",  // target of restore recommendations
+      "preferredProvider": "claude",  // overrides the automatic return target
+      "preferredModel": "claude-opus-5-5", // optional; defaults to the provider's first model
       "manualProvider": "codex"       // required when strategy = manual
     }
   },
@@ -32,7 +33,7 @@ The configuration is edited on the Smart Router page (**Settings** tab) and stor
     "circuitBreakerFailures": 3,
     "circuitBreakerWindowSec": 900,
     "minSwitchIntervalSec": 900,
-    "maxSwitchesPerAgentPerHour": 2
+    "maxSwitchesPerAgentPerHour": 4
   },
   "paidApi": {
     "enabled": false,
@@ -52,7 +53,8 @@ The configuration is edited on the Smart Router page (**Settings** tab) and stor
 | `adapterType` | Paperclip adapter that runs the provider |
 | `configIncludes` | Optional marker to tell providers on the same adapter apart, matched against the agent's adapter configuration (e.g. the name of a custom Codex model provider) |
 | `adapterConfig` | Overlay applied on switch. Allowed keys: `model`, `effort`, `modelReasoningEffort`, `reasoningEffort`, `search`, `fastMode`, `engine`, `timeoutSec`, `graceSec`, `maxTurnsPerRun` |
-| `models` | Supported models. The first one is used when the overlay sets no model. |
+| `models` | Models in fallback order. The first one is used when switching to this provider. |
+| `modelFailover` | Default `true`. A quota, rate-limit or model error is charged to the reporting model, and the agent moves to the next listed model of the same CLI before moving to another CLI. Set `false` when the provider's limit always covers all models. |
 | `subscriptionProfile` | Quota scope. Providers with the same profile share exhaustion and cooldown. |
 | `priority`, `costTier`, `qualityRank` | Ordering inputs for strategies |
 | `enabled` | Disabled providers are never selected |
@@ -63,8 +65,8 @@ The configuration is edited on the Smart Router page (**Settings** tab) and stor
 
 | Provider | Adapter | Profile | Enabled | Capabilities |
 | --- | --- | --- | --- | --- |
-| codex | `codex_local` | chatgpt | yes | tools, images, managed_mcp, connector_tools, long_context, web_search |
-| claude | `claude_local` | claude | yes | tools, images, connector_tools, long_context, web_search |
+| codex (`gpt-6.2-sol`, `gpt-5.6-sol`) | `codex_local` | chatgpt | yes | tools, images, managed_mcp, connector_tools, long_context, web_search |
+| claude (`claude-sonnet-5-5`, `claude-opus-5-5`) | `claude_local` | claude | yes | tools, images, connector_tools, long_context, web_search |
 | gemini | `gemini_local` | google | yes | tools, images, long_context, web_search |
 | ollama | `codex_local` + marker `ollama` | local-ollama | **no** | tools, managed_mcp, connector_tools |
 | paid_api | `http` | paid-api | **no** | tools |
@@ -89,4 +91,4 @@ After ordering, every candidate is checked for exclusion (the failed provider), 
 
 ## Paid API
 
-Disabled by default. When enabled, the daily, monthly, per-agent and per-task limits must all be greater than zero. Otherwise every paid request is refused (`not_enforceable`). Reservations are atomic, and notifications are emitted at `warnPercent`. Assisted switching never targets a paid provider in version 0.1. The reservation API is in place for the Phase 2 paid backend.
+Disabled by default. When enabled, the daily, monthly, per-agent and per-task limits must all be greater than zero. Otherwise every paid request is refused (`not_enforceable`). Reservations are atomic, and notifications are emitted at `warnPercent`. Switching never targets a paid provider in this version. The reservation API is in place for the Phase 2 paid backend.

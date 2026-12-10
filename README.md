@@ -1,22 +1,24 @@
 # Paperclip Smart Router
 
-A self-hosted [Paperclip](https://github.com/paperclipai/paperclip) plugin that keeps autonomous agents working when a subscription runs out. It detects provider quota, rate-limit, login and availability failures from Paperclip's own run records. It keeps shared cooldown state for each subscription and recommends a fallback provider that offers the capabilities the agent needs. A board user applies the switch with one confirmed click, as a normal, revisioned agent configuration change.
+A self-hosted [Paperclip](https://github.com/paperclipai/paperclip) plugin that keeps autonomous agents working when a subscription runs out. It detects provider quota, rate-limit, login and availability failures from Paperclip's own run records. It keeps shared cooldown state for each subscription and model. When a limit is reached, it moves the agent to the next model of the same CLI, then to the next CLI that offers the capabilities the agent needs, and moves it back once the limit resets. Every switch is a normal, revisioned agent configuration change.
 
-No gateway, no extra service, no credentials: agents keep running on the official Codex, Claude Code and Gemini CLIs, each signed in with the owner's own login.
+No gateway and no extra service: agents keep running on the official Codex, Claude Code and Gemini CLIs, each signed in with the owner's own login.
 
 ## What it does
 
 - **Failure classification**: quota exhausted, rate limited, login expired, provider or model unavailable. These are kept apart from task failures (failed commands, timeouts, wrong results), which never cause a switch.
 - **Shared quota state**: one exhausted subscription cools down for every agent that uses it. Reset times come only from what the provider reported; otherwise they are shown as unknown.
 - **Fallback chains and routing strategies**: subscription-first, fixed priority, lowest cost, best available, task-based, local-first and manual. Set globally or per agent, with capability checks (tools, connector tools, managed MCP, images, long context, web search).
-- **Recovery**: cooldowns expire automatically, and idle agents get a one-click restore to their preferred provider. Running work is never interrupted. Minimum intervals, hourly limits and a circuit breaker prevent flapping.
+- **Model and CLI failover**: limits are tracked per model where the provider allows it, so an agent first moves to another model of the same CLI (for example from `gpt-6.2-sol` to `gpt-5.6-sol`) before it moves to another CLI.
+- **Automatic or confirmed switching**: in `auto` mode the worker switches idle agents itself and retries the interrupted run on the new model. In `assist` mode a board user confirms each switch with one click.
+- **Recovery**: cooldowns expire automatically, and agents return to the model they started on once it is available. Running work is never interrupted. Hourly limits, a minimum interval before a restore and a circuit breaker prevent flapping.
 - **Safe execution**: an action ledger gives agents idempotency keys for emails, record changes, payments, deployments and other side effects. Completed actions are not repeated. Unverified ones block the task for reconciliation.
 - **Cost control**: paid-API fallback is off by default. When it is enabled, reservations are atomic and enforce daily, monthly, per-agent and per-task limits.
 - **Dashboard**: providers, agents, recommendations, activity, ledger and a versioned configuration editor inside Paperclip.
 
-## Why switches need a click
+## How automatic switching works
 
-Paperclip's plugin API cannot change an agent's adapter. The router does not fork Paperclip or store a board credential. Instead, the operator's browser applies the switch through Paperclip's own `PATCH /api/agents/:id`, with optimistic revision checks and full audit. Unattended switching is planned via an upstream plugin capability; see [ADR 001](docs/adr/001-routing-architecture.md).
+Paperclip's plugin API cannot change an agent's adapter or model. Until it can, automatic mode uses a dedicated, expiring Paperclip board API key that the operator stores in Paperclip's own secret store with [`scripts/enable-auto-switch.ps1`](scripts/enable-auto-switch.ps1). The worker resolves it for each switch and only calls Paperclip's agent configuration, revision, rollback and wakeup endpoints on `127.0.0.1`, with optimistic revision checks and full audit. Without a key, switching stays one-click manual. A plugin capability that makes the key unnecessary is proposed upstream; see [ADR 001](docs/adr/001-routing-architecture.md) and [the proposal](docs/upstream-agents-adapter-capability.md).
 
 ## Quick start
 
@@ -39,6 +41,7 @@ See [operations](docs/operations.md) for authentication, post-install checks, up
 - [Testing](docs/testing.md)
 - [Operations](docs/operations.md)
 - [Roadmap and backlog](docs/roadmap.md)
+- [Upstream proposal: plugin capability to switch an agent's model](docs/upstream-agents-adapter-capability.md)
 - [Changelog](CHANGELOG.md)
 
 ## Compatibility
