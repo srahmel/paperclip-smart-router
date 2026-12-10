@@ -1,0 +1,224 @@
+/**
+ * Shared domain types for the smart router.
+ *
+ * Provider identity, quota and health are kept separate from agent identity:
+ * an agent is always the same Paperclip agent record, a provider is only the
+ * runtime (adapter type plus a small adapter configuration overlay) it uses.
+ */
+
+export const CAPABILITIES = [
+  "tools",
+  "images",
+  "managed_mcp",
+  "connector_tools",
+  "long_context",
+  "web_search",
+] as const;
+export type Capability = (typeof CAPABILITIES)[number];
+
+export const ROUTING_STRATEGIES = [
+  "subscription_first",
+  "fixed_priority",
+  "lowest_cost",
+  "best_available",
+  "task_based",
+  "local_first",
+  "manual",
+] as const;
+export type RoutingStrategy = (typeof ROUTING_STRATEGIES)[number];
+
+export type AuthType = "cli_subscription" | "local" | "api_key";
+export type RouterMode = "observe" | "assist";
+
+export interface ProviderConfig {
+  /** Stable identifier, e.g. "codex". */
+  id: string;
+  displayName: string;
+  authType: AuthType;
+  /** Paperclip adapter type that runs this provider, e.g. "codex_local". */
+  adapterType: string;
+  /**
+   * Optional marker used to tell providers that share an adapter type apart,
+   * matched against the serialized adapter configuration (e.g. "pc_ollama").
+   */
+  configIncludes?: string;
+  /** Overlay applied to the agent's adapter configuration when switching. */
+  adapterConfig: Record<string, unknown>;
+  models: string[];
+  /** Quota is shared by every provider and agent that uses this profile. */
+  subscriptionProfile: string;
+  /** Lower value = preferred. */
+  priority: number;
+  enabled: boolean;
+  /** True when a request is billed per use (API key). Disabled by default. */
+  paid: boolean;
+  /** Relative cost ordering used by the lowest_cost strategy. 0 = included in a subscription. */
+  costTier: number;
+  /** Estimated cost of one run; required before a paid provider can be selected. */
+  estimatedCostPerRunUsd?: number;
+  /** Higher value = stronger model, used by best_available. */
+  qualityRank: number;
+  capabilities: Capability[];
+}
+
+export interface AgentPolicy {
+  strategy?: RoutingStrategy;
+  chain?: string[];
+  requires?: Capability[];
+  manualProvider?: string;
+  /** Provider the agent should return to once it is available again. */
+  preferredProvider?: string;
+}
+
+export interface TaskRule {
+  /** Case-insensitive keyword matched against issue labels and title. */
+  match: string;
+  requires?: Capability[];
+  preferProviders?: string[];
+}
+
+export interface FailoverSettings {
+  rateLimitCooldownSec: number;
+  /** Used when a provider reports exhaustion without a reset time. */
+  unknownResetCooldownSec: number;
+  unavailableCooldownSec: number;
+  modelUnavailableCooldownSec: number;
+  circuitBreakerFailures: number;
+  circuitBreakerWindowSec: number;
+  minSwitchIntervalSec: number;
+  maxSwitchesPerAgentPerHour: number;
+}
+
+export interface PaidApiSettings {
+  enabled: boolean;
+  dailyLimitUsd: number;
+  monthlyLimitUsd: number;
+  perAgentDailyLimitUsd: number;
+  perTaskLimitUsd: number;
+  warnPercent: number;
+}
+
+export interface RouterConfig {
+  schemaVersion: 1;
+  mode: RouterMode;
+  defaultStrategy: RoutingStrategy;
+  defaultChain: string[];
+  defaultRequires: Capability[];
+  providers: ProviderConfig[];
+  agentPolicies: Record<string, AgentPolicy>;
+  taskRules: TaskRule[];
+  failover: FailoverSettings;
+  paidApi: PaidApiSettings;
+}
+
+export type FailureKind =
+  | "quota_exhausted"
+  | "rate_limited"
+  | "auth_expired"
+  | "provider_unavailable"
+  | "model_unavailable"
+  | "provider_transient"
+  | "provider_wait"
+  | "task_failure"
+  | "unknown";
+
+export type ResetSource = "provider" | "configured_default";
+
+export interface FailureClassification {
+  kind: FailureKind;
+  /** True when this failure alone makes the provider ineligible for new work. */
+  failoverEligible: boolean;
+  /** Counts toward the provider circuit breaker. */
+  providerFault: boolean;
+  /** Reset reported by the provider or Paperclip's adapter; never invented. */
+  resetAt: string | null;
+  evidence: string;
+}
+
+export type QuotaStatus = "available" | "exhausted" | "rate_limited" | "unknown";
+export type AuthStatus = "ok" | "expired" | "unknown";
+export type HealthStatus = "healthy" | "degraded" | "unavailable" | "unknown";
+
+export interface ProfileState {
+  profile: string;
+  quota: QuotaStatus;
+  /** Reset reported by the provider; null when unknown. */
+  resetAt: string | null;
+  /** When the router will consider the profile again. */
+  cooldownUntil: string | null;
+  cooldownSource: ResetSource | null;
+  auth: AuthStatus;
+  updatedAt: string | null;
+}
+
+export interface FailureRecord {
+  at: string;
+  kind: FailureKind;
+  errorCode: string | null;
+  message: string;
+  runId: string | null;
+  agentId: string | null;
+}
+
+export interface ProviderState {
+  providerId: string;
+  health: HealthStatus;
+  lastSuccessAt: string | null;
+  lastFailure: FailureRecord | null;
+  /** ISO timestamps of recent provider faults (bounded). */
+  recentFaults: string[];
+  circuitOpenUntil: string | null;
+  modelUnavailableUntil: string | null;
+}
+
+export interface AgentRoutingState {
+  agentId: string;
+  companyId: string;
+  /** Provider the agent ran on before the most recent switch. */
+  switches: SwitchRecord[];
+  activeRunIds: string[];
+  lastProviderId: string | null;
+  lastFailedRunId: string | null;
+  lastFailedIssueId: string | null;
+}
+
+export interface SwitchRecord {
+  at: string;
+  fromProviderId: string | null;
+  toProviderId: string;
+  reason: string;
+  actorUserId: string | null;
+  /** Revision to roll back to for an exact restore, when one existed. */
+  restoreRevisionId: string | null;
+  kind: "failover" | "restore";
+}
+
+export interface RouterState {
+  schemaVersion: 1;
+  profiles: Record<string, ProfileState>;
+  providers: Record<string, ProviderState>;
+  agents: Record<string, AgentRoutingState>;
+}
+
+export interface RoutingEvent {
+  id: string;
+  at: string;
+  type:
+    | "provider_failure"
+    | "provider_success"
+    | "provider_recovered"
+    | "decision"
+    | "switch_applied"
+    | "switch_restored"
+    | "budget_threshold"
+    | "budget_denied"
+    | "ledger_reconcile"
+    | "config_changed"
+    | "provider_reset";
+  companyId: string | null;
+  agentId: string | null;
+  providerId: string | null;
+  runId: string | null;
+  summary: string;
+  detail: Record<string, unknown>;
+}
