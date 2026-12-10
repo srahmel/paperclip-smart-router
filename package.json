@@ -4,10 +4,20 @@
   "description": "Subscription-aware provider failover, quota cooldowns and routing audit for Paperclip agents",
   "type": "module",
   "packageManager": "pnpm@9.15.4",
-  "engines": { "node": ">=24.11.0" },
+  "engines": {
+    "node": ">=24.11.0"
+  },
   "repository": "github:srahmel/paperclip-smart-router",
   "license": "MIT",
-  "files": ["migrations", "dist/manifest.js", "dist/worker.js", "dist/ui/index.js", "README.md", "LICENSE", "CHANGELOG.md"],
+  "files": [
+    "migrations",
+    "dist/manifest.js",
+    "dist/worker.js",
+    "dist/ui/index.js",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
   "paperclipPlugin": {
     "manifest": "./dist/manifest.js",
     "worker": "./dist/worker.js",
@@ -19,12 +29,14 @@
     "test": "node --disable-warning=ExperimentalWarning --test tests/*.test.ts",
     "verify": "pnpm typecheck && pnpm test && pnpm build"
   },
-  "peerDependencies": { "react": ">=18" },
+  "peerDependencies": {
+    "react": ">=18"
+  },
   "devDependencies": {
     "@paperclipai/plugin-sdk": "2026.1202.0",
     "@types/node": "^24.0.0",
     "@types/react": "^19.0.0",
-    "esbuild": "^0.27.3",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.0"
   }
 }

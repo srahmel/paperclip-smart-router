@@ -1,0 +1,72 @@
+# Operations
+
+## Requirements
+
+- Paperclip v2026.1202.0 or a compatible later release (plugin API version 1, plugin database namespaces)
+- Node.js ≥ 24.11 and pnpm for building
+- An instance administrator to install and upgrade plugins
+
+## Install (local path)
+
+```powershell
+git clone https://github.com/srahmel/paperclip-smart-router.git
+cd paperclip-smart-router
+pnpm install
+pnpm verify
+```
+
+Install the checkout's absolute path through the Paperclip plugin API. On an authenticated instance, sign the CLI in first: the command prints a challenge, which an instance admin approves in the browser.
+
+```powershell
+pnpm paperclipai auth login --api-base http://127.0.0.1:3100
+pnpm paperclipai plugin install --local "C:\path\to\paperclip-smart-router" --api-base http://127.0.0.1:3100
+pnpm paperclipai plugin inspect srahmel.smart-router --api-base http://127.0.0.1:3100
+```
+
+Run the `paperclipai` commands from the Paperclip checkout. When the work is done, revoke the temporary CLI credential (`paperclipai auth logout`, then revoke the key under **Settings**).
+
+The install runs `migrations/001_routing_events.sql` in the namespace `plugin_smart_router_2f4b9d9bf8`. The plugin then starts in **assist** mode with the default provider registry. Nothing changes until an operator clicks a switch.
+
+### Post-install checks
+
+1. `plugin inspect` reports status `ready` with no `lastError`.
+2. **Smart Router** appears in the company sidebar, and the dashboard widget lists the providers.
+3. The Agents tab lists the company's agents with their current provider.
+4. Review the configuration, especially `defaultRequires` and per-agent policies, before using the Switch button.
+
+## Day-to-day use
+
+- **Recommendation shown**: open the Agents tab and read the reason and warnings, then click **Switch**. Optionally wake the agent so the interrupted task continues right away. The manual wake also skips Paperclip's per-agent wait for the old provider's reset.
+- **Provider back**: after the cooldown expires (checked every 5 minutes), idle agents get a **Restore** recommendation. Restore rolls back to the configuration revision recorded before the failover.
+- **Login expired**: sign the CLI in again on the host with its own supported login command, then click **Mark fixed** for that provider.
+- **Action ledger**: when a task is blocked for reconciliation, check the target system and choose **It happened** or **Safe to retry**, then unblock the task in Paperclip.
+
+## Upgrade
+
+1. `git pull`, `pnpm install`, `pnpm verify` in the plugin checkout. Bump the version in `package.json` for every release push.
+2. For a local-path install, Paperclip reloads the rebuilt files. Confirm with `plugin inspect` that the new version is `ready`.
+3. If new capabilities were added, the host requires an instance-admin upgrade approval under **Settings → System plugins**.
+4. Configuration is versioned (`schemaVersion`). An unsupported stored version makes the router fall back to observe mode instead of failing.
+
+## Rollback
+
+- **Plugin version**: check out the previous tag, `pnpm verify`, and let Paperclip reload, or reinstall the earlier build. Plugin state and the audit table are kept.
+- **A single switch**: use **Restore**, or roll back the agent's configuration revision in Paperclip (agent → configuration history).
+- **Disable the router**: `paperclipai plugin disable srahmel.smart-router`. Paperclip continues unchanged and its own quota wait remains active. Agents keep their last configuration.
+- **Uninstall**: `paperclipai plugin uninstall srahmel.smart-router` keeps state for a later reinstall. `--force` purges state and should only be used deliberately.
+
+## Monitoring
+
+- Smart Router page → Activity: failures, decisions, recoveries, switches, budget and ledger events
+- Paperclip agent activity: one entry per failover-eligible failure and per switch
+- `routing_events` table in the plugin namespace: durable audit history
+- Worker logs (Paperclip plugin logs): handler errors, all redacted
+
+## Controlled live smoke test
+
+Do this only after the security review and with approval for one non-critical agent:
+
+1. Pick an idle agent with an approved fallback.
+2. On the Providers tab, disable that agent's current provider. This simulates unavailability without using up any quota. The agent row shows a failover recommendation.
+3. Click **Switch**, verify the new configuration revision in Paperclip, and run one manual heartbeat.
+4. Re-enable the provider and click **Restore**. Verify the configuration matches the pre-switch revision.
