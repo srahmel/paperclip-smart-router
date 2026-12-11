@@ -1,6 +1,6 @@
 {
   "name": "@srahmel/paperclip-smart-router",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "Subscription-aware provider failover, quota cooldowns and routing audit for Paperclip agents",
   "type": "module",
   "packageManager": "pnpm@9.15.4",

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.4 – 2026-12-11
+
+- The refused-model rule from 0.7.3 now applies whatever error code Paperclip assigns (it also uses `configuration_incomplete`).
+
 ## 0.7.3 – 2026-12-11
 
 - Fixed: a model the account cannot use (Codex: "The '…' model is not supported when using Codex with a ChatGPT account", reported by Paperclip only as `adapter_failed`) is now recognised. The router marks the model unavailable for every agent on that subscription and moves on, instead of counting it as a task failure.

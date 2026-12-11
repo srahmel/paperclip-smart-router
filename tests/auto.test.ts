@@ -62,6 +62,8 @@ describe("model failover", () => {
       error: '{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The \'gpt-5.6-sol\' model is not supported when using Codex with a ChatGPT account.","code":"model_not_found"}}',
     });
     assert.equal(r.classification.kind, "model_unavailable");
+    const again = await fail(service, agent, "r2", { errorCode: "configuration_incomplete", error: "The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account." });
+    assert.equal(again.classification.kind, "model_unavailable");
     assert.ok(r.decision?.selected);
     assert.notDeepEqual([r.decision?.selected, r.decision?.selectedModel], ["codex", "gpt-5.6-sol"]);
   });
