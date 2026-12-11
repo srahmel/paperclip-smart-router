@@ -26,6 +26,10 @@ const WAIT_CODES = new Set(["provider_limit_wait"]);
 /** Conservative wording fallbacks, used only when no structured code exists. */
 const QUOTA_TEXT = /usage limit|quota (?:has been )?(?:exceeded|exhausted)|out of (?:credits|usage)|limit reached for/i;
 const RATE_TEXT = /rate.?limit|too many requests|\b429\b/i;
+/** The provider refused the model itself (e.g. Codex: "model is not supported when using Codex with a ChatGPT account"). */
+const MODEL_TEXT = /"code"\s*:\s*"model_not_found"|model (?:is )?not supported|unsupported model|model[^.]{0,60}does not exist|unknown model/i;
+/** Generic adapter codes that say nothing about the cause; the message may still say more. */
+const GENERIC_CODES = new Set(["adapter_failed", "process_exit", "unknown"]);
 const AUTH_TEXT = /not logged in|please (?:log ?in|sign in)|authentication (?:failed|required)|invalid (?:api key|credentials)|token (?:has )?expired/i;
 
 /** Wording of a limit on the whole subscription (e.g. Codex "You've hit your usage limit"). */
@@ -100,6 +104,11 @@ function classifyCore(input: RunFailureInput, now: Date): FailureClassification 
   if (MODEL_CODES.has(code)) return result("model_unavailable", null, `errorCode=${code}`);
   if (UNAVAILABLE_CODES.has(code)) return result("provider_unavailable", resetAt, `errorCode=${code}`);
   if (TRANSIENT_CODE.test(code) || family === "transient_upstream") return result("provider_transient", resetAt, `errorCode=${code || family}`);
+
+  // 2b. A generic adapter code whose message names a refused model.
+  if ((GENERIC_CODES.has(code) || !code) && MODEL_TEXT.test(`${input.error ?? ""} ${input.providerFailure?.message ?? ""}`)) {
+    return result("model_unavailable", null, `error text (model refused)${code ? `, errorCode=${code}` : ""}`);
+  }
 
   // 3. Wording fallback, only when the adapter gave no structured code.
   if (!code && !family) {

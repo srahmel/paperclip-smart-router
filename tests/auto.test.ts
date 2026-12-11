@@ -54,6 +54,18 @@ describe("model failover", () => {
     assert.equal(codex.resetAt, new Date("2026-12-13T08:43:00").toISOString());
   });
 
+  it("moves off a model the account cannot use", async () => {
+    const { service } = await autoService();
+    const agent = onModel(codexAgent(1), "codex_local", "gpt-5.6-sol");
+    const r = await fail(service, agent, "r1", {
+      errorCode: "adapter_failed",
+      error: '{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The \'gpt-5.6-sol\' model is not supported when using Codex with a ChatGPT account.","code":"model_not_found"}}',
+    });
+    assert.equal(r.classification.kind, "model_unavailable");
+    assert.ok(r.decision?.selected);
+    assert.notDeepEqual([r.decision?.selected, r.decision?.selectedModel], ["codex", "gpt-5.6-sol"]);
+  });
+
   it("charges the whole subscription when model failover is off", async () => {
     const { service } = await makeService(auto);
     const r = await fail(service, codexAgent(1), "r1");

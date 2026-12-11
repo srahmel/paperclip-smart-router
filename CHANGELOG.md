@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.3 – 2026-12-11
+
+- Fixed: a model the account cannot use (Codex: "The '…' model is not supported when using Codex with a ChatGPT account", reported by Paperclip only as `adapter_failed`) is now recognised. The router marks the model unavailable for every agent on that subscription and moves on, instead of counting it as a task failure.
+
 ## 0.7.2 – 2026-12-11
 
 - Fixed: a limit on the whole subscription (Codex: "You've hit your usage limit … purchase more credits") now blocks the whole CLI, so agents move to the next CLI instead of another model on the same exhausted account. Before, it was treated as a limit on one model.
