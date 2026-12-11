@@ -298,12 +298,12 @@ function Providers({ data, onChanged }: { data: Overview; onChanged: () => void 
                   <td>
                     {!loginApplies ? <span className="sr-muted">—</span>
                       : !signal ? "…"
-                      : !loginCheckReliable(p.adapterType) && signal !== "present" ? <span className="sr-muted" title="Agent runs use the Claude login of this computer's user. Paperclip's checks cannot see it, so real runs decide.">checked by agent runs</span>
+                      : !loginCheckReliable(p.adapterType) && signal !== "present" ? <span className="sr-muted" title="Agent runs use the Claude CLI login of this computer's user. Paperclip's quick check cannot see it; Full test and real runs can.">checked by agent runs</span>
                       : <span className={signal === "absent" ? "sr-error" : ""}>{({ present: "signed in", absent: "not signed in", unknown: "unknown" } as const)[signal]}</span>}
                     {test === "running" && <div className="sr-muted">testing…</div>}
                     {test && test !== "running" && ("error" in test
                       ? <div className="sr-error">{test.error}</div>
-                      : <div className="sr-muted">test: installed {yesNo(test.installed)}, signed in {loginCheckReliable(p.adapterType) || test.signedIn ? yesNo(test.signedIn) : "not visible to the test"}, replied {test.replied === null ? "not tested" : yesNo(test.replied)}{test.usageLimited ? ", usage limit reached" : ""}{test.notes.map((n, i) => <div key={i}>{n}</div>)}</div>)}
+                      : <div className="sr-muted">test: installed {yesNo(test.installed)}, signed in {yesNo(test.signedIn)}, replied {test.replied === null ? "not tested" : yesNo(test.replied)}{test.usageLimited ? ", usage limit reached" : ""}{test.notes.map((n, i) => <div key={i}>{n}</div>)}</div>)}
                   </td>
                   <td className="sr-nowrap">
                     {p.resetAt ? `until ${fmt(p.resetAt)}` : p.cooldownUntil ? `skipped until ${fmt(p.cooldownUntil)}` : p.quota === "exhausted" ? "exhausted" : "—"}
@@ -745,7 +745,7 @@ function useCliChecks(providers: Provider[], onChanged: () => void) {
       const summary = summarizeEnvironmentTest(await testEnvironment(companyId, type));
       setTests((t) => ({ ...t, [type]: summary }));
       if (summary.signedIn !== null) {
-        await recordLogin({ adapterType: type, signal: summary.signedIn ? "present" : "absent" });
+        await recordLogin({ adapterType: type, signal: summary.signedIn ? "present" : "absent", source: "full_test" });
         onChanged();
       }
     } catch (err) {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.5 – 2026-12-11
+
+- **Full test** is now trusted for every CLI: a failing one blocks the CLI, and a passing one lifts a login block (also one set by a failed run) without **Mark fixed**.
+- Docs: local runs need the CLI signed in on the Paperclip host (for Claude: `claude auth login`); a login in the desktop apps does not count. This replaces the 0.7.1 claim that Claude needs no setup.
+
 ## 0.7.4 – 2026-12-11
 
 - The refused-model rule from 0.7.3 now applies whatever error code Paperclip assigns (it also uses `configuration_incomplete`).

@@ -158,7 +158,7 @@ export class RouterService {
    * "present" only lifts a block this signal set, because a login file says
    * nothing about quota or validity.
    */
-  async recordCliLogin(adapterType: string, signal: "present" | "absent" | "unknown", actorUserId: string | null): Promise<string[]> {
+  async recordCliLogin(adapterType: string, signal: "present" | "absent" | "unknown", actorUserId: string | null, source: "quick_check" | "full_test" = "quick_check"): Promise<string[]> {
     return this.mutex.run(async () => {
       const { config, state } = await this.load();
       const changed: string[] = [];
@@ -167,10 +167,13 @@ export class RouterService {
         const before = profile.auth;
         // Only a reliable check can block. For other CLIs real runs decide, and an
         // older "missing" (set by earlier versions from an unreliable check) is lifted.
-        const reliable = loginCheckReliable(adapterType);
+        // The full test runs the CLI itself, so its answer is reliable for every CLI.
+        const reliable = loginCheckReliable(adapterType) || source === "full_test";
         const absent = signal === "absent" && reliable;
         if (absent && before !== "missing") profile.auth = "missing";
         else if (before === "missing" && (signal === "present" || !reliable)) profile.auth = "unknown";
+        // A passing full test is fresh proof of a working login and lifts an expired one too.
+        else if (before === "expired" && signal === "present" && source === "full_test") profile.auth = "unknown";
         else continue;
         profile.updatedAt = this.now().toISOString();
         changed.push(provider.id);

@@ -30,11 +30,10 @@ export function parseAdapterList(raw: unknown): AdapterInfo[] {
 export const isLocalCli = (type: string) => !NON_CLI.has(type);
 
 /**
- * Adapters whose Paperclip login checks see the same login that real local
- * runs use. For Claude they do not: local runs use the host user's Claude login
- * (~/.claude), while the quick signal checks only a login stored in Paperclip
- * and the environment test runs Claude in a reduced environment. A "not signed
- * in" from those checks must therefore not block Claude; real runs decide.
+ * Adapters whose quick login signal sees the login that real local runs use.
+ * For Claude it does not: it checks only a login stored in Paperclip, while
+ * local runs use the host CLI login (~/.claude). Its "absent" therefore must
+ * not block Claude. The full test runs the CLI itself and is reliable for all.
  */
 const RELIABLE_LOGIN_CHECK = new Set(["codex_local"]);
 

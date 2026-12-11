@@ -111,7 +111,7 @@ Open the **Providers** tab. One table shows each CLI's live state:
 - **Login**: Paperclip's quick login check. It reads local state only. For Codex it sees the login that agent runs use, so a missing login stops the router from choosing Codex until a login is found again or a run succeeds.
 - **Full test**: Paperclip's environment test. It checks the command and the login and sends one small request, so it runs only after you confirm. When Paperclip skips the request, the reason is shown.
 
-Claude needs no setup here. Local Claude agent runs use the Claude login of the user who runs Paperclip (`~/.claude`). Paperclip's checks cannot see that login: the quick check looks only for a login stored in Paperclip, and the test runs Claude in a reduced environment. The router therefore shows "checked by agent runs" for Claude and lets real runs decide. A run that fails on the login blocks Claude as a fallback; the next successful run lifts the block.
+Local agent runs use the **command-line login on the Paperclip host**, not a login in the Claude or ChatGPT desktop apps. Sign each CLI in once as the user who runs Paperclip, for example `claude auth login` for Claude Code, then run **Full test**. A passing Full test lifts a login block at once; a failing one blocks the CLI. Paperclip's quick check cannot see Claude's host login, so for Claude the Login column says "checked by agent runs" until a Full test or a real run decides.
 
 To install another CLI such as Gemini, install and sign in to it on the Paperclip host, then run **Full test** and enable its provider in Settings.
 

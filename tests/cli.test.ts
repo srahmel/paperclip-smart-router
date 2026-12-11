@@ -63,4 +63,12 @@ describe("CLI detection", () => {
     const claude = (await service.overview("c1", [])).providers.find((p) => p.id === "claude")!;
     assert.notEqual(claude.auth, "missing");
   });
+
+  it("trusts the full test for every CLI, and a passing one lifts an expired login", async () => {
+    const { service } = await makeService();
+    assert.deepEqual(await service.recordCliLogin("claude_local", "absent", "u1", "full_test"), ["claude"]);
+    assert.deepEqual(await service.recordCliLogin("claude_local", "present", "u1", "full_test"), ["claude"]);
+    const claude = (await service.overview("c1", [])).providers.find((p) => p.id === "claude")!;
+    assert.equal(claude.eligible, true);
+  });
 });
