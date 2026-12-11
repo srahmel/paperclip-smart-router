@@ -100,7 +100,7 @@ export function applyFailure(
   const p = providerState(state, provider.id);
   const profile = profileState(state, provider.subscriptionProfile);
   const f = config.failover;
-  const scoped = modelScope(provider, model);
+  const scoped = failure.accountWide ? null : modelScope(provider, model);
 
   const limitModel = (m: string, status: ModelLimit["status"], resetAt: string | null, fallbackSec: number) => {
     const existing = profile.models[m];

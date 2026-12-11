@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.2 – 2026-12-11
+
+- Fixed: a limit on the whole subscription (Codex: "You've hit your usage limit … purchase more credits") now blocks the whole CLI, so agents move to the next CLI instead of another model on the same exhausted account. Before, it was treated as a limit on one model.
+- Reset times that the provider writes into its error message ("try again at Dec 13th, 2026 8:43 AM", "try again in 2 hours") are now used. Before, the router assumed a one-hour cooldown and then treated the exhausted CLI as available again.
+
 ## 0.7.1 – 2026-12-11
 
 - Claude works as a fallback without setup again. Local Claude runs use the host user's Claude login, which Paperclip's quick check and environment test cannot see, so those checks no longer block Claude; real runs decide. A block set by 0.7.0 is lifted automatically on the next check. Codex keeps its login check.

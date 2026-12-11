@@ -51,6 +51,6 @@ export const quotaFailure = (runId: string, extra: Record<string, unknown> = {})
   issueId: "issue-1",
   status: "failed",
   errorCode: "provider_quota",
-  error: "You've hit your usage limit.",
+  error: "Quota exceeded for this model.",
   ...extra,
 });

@@ -20,7 +20,7 @@
 
 | Module | Responsibility |
 | --- | --- |
-| `src/core/classify.ts` | Maps Paperclip run facts (`errorCode`, `errorFamily`, `providerFailure`, `retryNotBefore`) to failure kinds. It separates provider faults from task failures and never invents reset times. |
+| `src/core/classify.ts` | Maps Paperclip run facts (`errorCode`, `errorFamily`, `providerFailure`, `retryNotBefore`, error text) to failure kinds. It separates provider faults from task failures, tells account-wide limits from model limits, and takes reset times only from Paperclip or the provider's own message; it never invents one. |
 | `src/core/state.ts` | Provider state machine. Quota and authentication belong to the **subscription profile** (shared by all agents and providers on it). Health, circuit breaker and model availability belong to the provider. |
 | `src/core/select.ts` | Deterministic, capability-aware selection for seven strategies with per-candidate rejection reasons |
 | `src/core/budget.ts` | Paid-API reservations with daily, monthly, per-agent and per-task limits. It refuses requests when limits are not configured. |

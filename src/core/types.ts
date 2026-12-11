@@ -146,6 +146,8 @@ export interface FailureClassification {
   providerFault: boolean;
   /** Reset reported by the provider or Paperclip's adapter; never invented. */
   resetAt: string | null;
+  /** The limit covers the whole subscription, not only the model that ran. */
+  accountWide?: boolean;
   evidence: string;
 }
 

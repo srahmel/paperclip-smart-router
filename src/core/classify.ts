@@ -28,6 +28,32 @@ const QUOTA_TEXT = /usage limit|quota (?:has been )?(?:exceeded|exhausted)|out o
 const RATE_TEXT = /rate.?limit|too many requests|\b429\b/i;
 const AUTH_TEXT = /not logged in|please (?:log ?in|sign in)|authentication (?:failed|required)|invalid (?:api key|credentials)|token (?:has )?expired/i;
 
+/** Wording of a limit on the whole subscription (e.g. Codex "You've hit your usage limit"). */
+const ACCOUNT_TEXT = /\byour usage limit|purchase more credits|upgrade (?:to|your) (?:plan|pro|max)|weekly (?:usage )?limit|5[- ]hour limit/i;
+
+const UNIT_SEC: Record<string, number> = { second: 1, minute: 60, hour: 3600, day: 86400 };
+
+/**
+ * Reads a reset time the provider wrote into its message, such as
+ * "try again at Dec 13th, 2026 8:43 AM" (host local time) or
+ * "try again in 2 hours 5 minutes". Returns null when there is none;
+ * nothing is guessed.
+ */
+export function resetFromText(text: string, now: Date): string | null {
+  const at = /(?:try again|resets?|available again)\s+(?:at|on)\s+([A-Z][a-z]{2,8}\.? \d{1,2}(?:st|nd|rd|th)?,? \d{4},? \d{1,2}:\d{2}(?:\s?[AP]M)?)/i.exec(text);
+  if (at) {
+    const t = Date.parse(at[1].replace(/(\d)(st|nd|rd|th)/i, "$1").replace(/,(?= \d{1,2}:)/, ""));
+    if (Number.isFinite(t) && t > now.getTime()) return new Date(t).toISOString();
+  }
+  const rel = /(?:try again|resets?)\s+in\s+((?:\d+\s*(?:seconds?|minutes?|hours?|days?)[\s,and]*)+)/i.exec(text);
+  if (rel) {
+    let sec = 0;
+    for (const m of rel[1].matchAll(/(\d+)\s*(second|minute|hour|day)s?/gi)) sec += Number(m[1]) * UNIT_SEC[m[2].toLowerCase()];
+    if (sec > 0) return new Date(now.getTime() + sec * 1000).toISOString();
+  }
+  return null;
+}
+
 function validIso(value: string | null | undefined): string | null {
   if (!value) return null;
   const t = Date.parse(value);
@@ -41,11 +67,23 @@ function result(kind: FailureKind, resetAt: string | null, evidence: string): Fa
   return { kind, failoverEligible, providerFault, resetAt, evidence };
 }
 
-export function classifyRunFailure(input: RunFailureInput): FailureClassification {
+export function classifyRunFailure(input: RunFailureInput, now: Date = new Date()): FailureClassification {
+  const result_ = classifyCore(input, now);
+  if (result_.kind !== "quota_exhausted" && result_.kind !== "rate_limited") return result_;
+  const text = `${input.error ?? ""} ${input.providerFailure?.message ?? ""}`;
+  return {
+    ...result_,
+    resetAt: result_.resetAt ?? resetFromText(text, now),
+    accountWide: result_.kind === "quota_exhausted" && ACCOUNT_TEXT.test(text),
+  };
+}
+
+function classifyCore(input: RunFailureInput, now: Date): FailureClassification {
   const code = (input.errorCode ?? "").trim();
   const family = (input.errorFamily ?? "").trim();
   const category = (input.providerFailure?.category ?? "").trim();
   const resetAt = validIso(input.providerFailure?.retryAt) ?? validIso(input.retryNotBefore);
+  void now;
 
   if (input.status === "cancelled" && !WAIT_CODES.has(code)) return result("task_failure", null, "run cancelled");
   if (WAIT_CODES.has(code)) return { ...result("provider_wait", resetAt, `errorCode=${code}`), providerFault: false };

@@ -42,6 +42,18 @@ describe("model failover", () => {
     assert.equal(ov.providers.find((p) => p.id === "codex")!.blockedReason, "all_models_limited");
   });
 
+  it("moves straight to another CLI when Codex reports an account-wide limit with its reset time", async () => {
+    const { service } = await autoService();
+    const agent = codexAgent(1);
+    const r = await fail(service, agent, "r1", {
+      error: "ACP agent reported a terminal limit failure.\nError running remote compact task: You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 13th, 2026 8:43 AM.",
+    });
+    assert.equal(r.decision?.selected, "claude");
+    const codex = (await service.overview(COMPANY, [agent])).providers.find((p) => p.id === "codex")!;
+    assert.equal(codex.eligible, false);
+    assert.equal(codex.resetAt, new Date("2026-12-13T08:43:00").toISOString());
+  });
+
   it("charges the whole subscription when model failover is off", async () => {
     const { service } = await makeService(auto);
     const r = await fail(service, codexAgent(1), "r1");

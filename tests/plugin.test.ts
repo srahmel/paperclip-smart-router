@@ -54,7 +54,7 @@ describe("plugin worker", () => {
 
   it("turns a quota failure event into a recommendation, activity entry and audit row", async () => {
     const h = await setup();
-    await h.emit("agent.run.failed", failed("run-1", "provider_quota", "You've hit your usage limit"), { companyId: COMPANY });
+    await h.emit("agent.run.failed", failed("run-1", "provider_quota", "Quota exceeded for this model"), { companyId: COMPANY });
     const overview = await h.getData<{ agents: Array<{ agentId: string; recommendation: { providerId: string; model: string | null } | null }> }>("overview", { companyId: COMPANY });
     const rec = overview.agents.find((a) => a.agentId === agentId(1))?.recommendation;
     // Next model of the same CLI first.
@@ -133,7 +133,7 @@ describe("plugin worker", () => {
     it("switches to the next model and retries the interrupted run without operator action", async () => {
       const { h, calls, restore } = await autoSetup();
       try {
-        await h.emit("agent.run.failed", { ...failed(RUN, "provider_quota", "You've hit your usage limit"), runId: RUN }, { companyId: COMPANY });
+        await h.emit("agent.run.failed", { ...failed(RUN, "provider_quota", "Quota exceeded for this model"), runId: RUN }, { companyId: COMPANY });
         const patch = calls.find((c) => c.method === "PATCH");
         assert.ok(patch, "the agent configuration was changed");
         assert.match(patch.url, new RegExp(`^http://127\\.0\\.0\\.1:3100/api/agents/${agentId(1)}$`));

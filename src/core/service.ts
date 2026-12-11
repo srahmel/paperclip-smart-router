@@ -259,7 +259,7 @@ export class RouterService {
     return this.mutex.run(async () => {
       const { config, state, budget, ledger } = await this.load();
       const now = this.now();
-      const classification = classifyRunFailure(input);
+      const classification = classifyRunFailure(input, now);
       const a = this.agentState(state, input.agentId, input.companyId);
       a.activeRunIds = a.activeRunIds.filter((id) => id !== input.runId);
       const provider = agent ? providerForAgent(config, agent) : null;
