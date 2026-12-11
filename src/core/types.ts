@@ -100,6 +100,8 @@ export interface FailoverSettings {
   circuitBreakerFailures: number;
   circuitBreakerWindowSec: number;
   minSwitchIntervalSec: number;
+  /** When the provider gave no reset time, wait this long after the failover before moving an agent back. */
+  restoreAfterUnknownResetSec: number;
   maxSwitchesPerAgentPerHour: number;
 }
 
@@ -238,6 +240,8 @@ export interface SwitchRecord {
   appliedRevisionId: string | null;
   kind: "failover" | "restore";
   automatic: boolean;
+  /** For a failover: whether the provider reported when the limit resets. */
+  resetKnown?: boolean;
 }
 
 export interface RouterState {

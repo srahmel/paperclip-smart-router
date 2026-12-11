@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.6 – 2026-12-11
+
+- When the provider reported no reset time, the router now waits `restoreAfterUnknownResetSec` (default 4 hours, "Wait before moving back when no reset time was reported" in Settings) after the failover before moving agents back. Before, it moved them back as soon as the guessed one-hour cooldown ended, often onto a CLI that was still limited. A reported reset time still allows an immediate restore once it has passed.
+
 ## 0.7.5 – 2026-12-11
 
 - **Full test** is now trusted for every CLI: a failing one blocks the CLI, and a passing one lifts a login block (also one set by a failed run) without **Mark fixed**.

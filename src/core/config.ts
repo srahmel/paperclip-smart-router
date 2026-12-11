@@ -139,6 +139,7 @@ export function defaultConfig(): RouterConfig {
       circuitBreakerFailures: 3,
       circuitBreakerWindowSec: 900,
       minSwitchIntervalSec: 900,
+      restoreAfterUnknownResetSec: 14400,
       maxSwitchesPerAgentPerHour: 4,
     },
     paidApi: {

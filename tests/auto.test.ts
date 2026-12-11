@@ -124,6 +124,9 @@ describe("automatic switching", () => {
 
     clock.advance(3600 + 60);
     await service.tick();
+    assert.equal((await service.autoActions(COMPANY, [moved])).length, 0, "no reset time was reported, so the end of the guessed cooldown is not enough");
+    clock.advance(3 * 3600);
+    await service.tick();
     const [restore] = await service.autoActions(COMPANY, [moved]);
     assert.equal(restore.kind, "restore");
     assert.equal(restore.toModel, "gpt-6.2-sol");
@@ -136,6 +139,18 @@ describe("automatic switching", () => {
     assert.equal(row.recommendation, null);
   });
 
+  it("moves back as soon as a reported reset time has passed", async () => {
+    const { service, clock } = await autoService();
+    const agent = codexAgent(1);
+    await fail(service, agent, "r1", { error: "You've hit your usage limit. Try again in 2 hours." });
+    const [failover] = await service.autoActions(COMPANY, [agent]);
+    await service.recordSwitch({ companyId: COMPANY, agent, fromProviderId: "codex", toProviderId: failover.toProviderId, fromModel: "gpt-6.2-sol", toModel: failover.toModel, kind: "failover", restoreRevisionId: REV_HOME, appliedRevisionId: null, actorUserId: null, automatic: true, reason: failover.reason });
+    clock.advance(2 * 3600 + 60);
+    await service.tick();
+    const [restore] = await service.autoActions(COMPANY, [onModel(agent, "claude_local", failover.toModel ?? "")]);
+    assert.equal(restore?.kind, "restore");
+  });
+
   it("returns to the original CLI and model after a chain of failovers", async () => {
     const { service, clock } = await autoService();
     const agent = codexAgent(1);
@@ -144,7 +159,7 @@ describe("automatic switching", () => {
     const second = onModel(agent, "codex_local", "gpt-5.6-sol");
     await fail(service, second, "r2");
     await service.recordSwitch({ companyId: COMPANY, agent: second, fromProviderId: "codex", toProviderId: "claude", fromModel: "gpt-5.6-sol", toModel: "claude-sonnet-5-5", kind: "failover", restoreRevisionId: REV_APPLIED, appliedRevisionId: null, actorUserId: null, automatic: true, reason: "b" });
-    clock.advance(3600 + 60);
+    clock.advance(4 * 3600 + 60);
     await service.tick();
     const [restore] = await service.autoActions(COMPANY, [onModel(agent, "claude_local", "claude-sonnet-5-5")]);
     assert.deepEqual([restore.toProviderId, restore.toModel, restore.restoreRevisionId], ["codex", "gpt-6.2-sol", REV_HOME]);

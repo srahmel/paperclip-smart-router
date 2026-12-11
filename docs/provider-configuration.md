@@ -33,6 +33,7 @@ The configuration is edited on the Smart Router page (**Settings** tab) and stor
     "circuitBreakerFailures": 3,
     "circuitBreakerWindowSec": 900,
     "minSwitchIntervalSec": 900,
+| `restoreAfterUnknownResetSec` | 14400 | When the provider gave no reset time, how long after the failover the router waits before moving the agent back. |
     "maxSwitchesPerAgentPerHour": 4
   },
   "paidApi": {

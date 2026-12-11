@@ -50,7 +50,7 @@ The 22 acceptance scenarios run with `modelFailover` off, so each subscription i
 
 ## Results (2026-12-10, Windows, Node 26.13)
 
-`pnpm verify`: typecheck clean; 79 tests, 79 passed, 0 failed; build produced `dist/manifest.js`, `dist/worker.js`, `dist/ui/index.js`.
+`pnpm verify`: typecheck clean; 80 tests, 80 passed, 0 failed; build produced `dist/manifest.js`, `dist/worker.js`, `dist/ui/index.js`.
 
 ## Not covered by automated tests
 

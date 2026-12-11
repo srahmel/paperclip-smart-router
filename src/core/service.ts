@@ -1,4 +1,7 @@
 import { loginCheckReliable } from "./cli.ts";
+
+/** Failover reasons come from describeBlock: only a limit with a provider reset time is "known". */
+const failoverResetKnown = (reason: string) => /(?:quota cooldown|limited) until /.test(reason) && !/reset unknown/.test(reason);
 import { commit as commitBudget, parseBudget, pruneBudget, release as releaseBudget, reserve, spend, type BudgetState } from "./budget.ts";
 import { classifyRunFailure, type RunFailureInput } from "./classify.ts";
 import { ConfigError, modelOf, parseConfig, providerForAgent } from "./config.ts";
@@ -454,7 +457,7 @@ export class RouterService {
     const home = this.homeTarget(config, a, agent.id);
     const target = home ? config.providers.find((p) => p.id === home.providerId) : undefined;
     const here = current ? { providerId: current.provider.id, model: current.model } : null;
-    if (home && target && !sameTarget(home, here) && !unavailability(state, target, now, home.model) && !(a?.activeRunIds.length)) {
+    if (home && target && !sameTarget(home, here) && !unavailability(state, target, now, home.model) && !(a?.activeRunIds.length) && !this.restoreTooEarly(config, a, now)) {
       return {
         current,
         blocked: null,
@@ -491,6 +494,18 @@ export class RouterService {
    * agent on a limited model cannot work at all; a restore additionally
    * waits for the minimum interval since the last switch.
    */
+  /**
+   * A cooldown without a provider reset time is only a guess. Moving agents
+   * back when it ends would send them to a CLI that may still be limited, so
+   * the router waits longer before a restore in that case.
+   */
+  private restoreTooEarly(config: RouterConfig, a: AgentRoutingState | undefined, now: Date): boolean {
+    const failover = a?.switches.filter((s) => s.kind === "failover").at(-1);
+    if (!failover) return false;
+    const known = failover.resetKnown ?? failoverResetKnown(failover.reason);
+    return !known && now.getTime() - Date.parse(failover.at) < config.failover.restoreAfterUnknownResetSec * 1000;
+  }
+
   private switchHold(config: RouterConfig, a: AgentRoutingState | undefined, now: Date, kind: "failover" | "restore"): string | null {
     if (!a?.switches.length) return null;
     const t = now.getTime();
@@ -628,6 +643,7 @@ export class RouterService {
         appliedRevisionId: input.appliedRevisionId ?? null,
         kind: input.kind,
         automatic: input.automatic ?? false,
+        ...(input.kind === "failover" ? { resetKnown: failoverResetKnown(input.reason) } : {}),
       };
       a.switches = [...a.switches, record].slice(-50);
       const to = { providerId: record.toProviderId, model: record.toModel };

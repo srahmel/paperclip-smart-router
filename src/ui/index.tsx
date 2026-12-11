@@ -401,6 +401,7 @@ const TIMING_FIELDS = [
   { key: "unavailableCooldownSec", label: "Wait after a provider outage", unit: "min" },
   { key: "modelUnavailableCooldownSec", label: "Wait after a model is unavailable", unit: "min" },
   { key: "minSwitchIntervalSec", label: "Minimum time before moving an agent back", unit: "min" },
+  { key: "restoreAfterUnknownResetSec", label: "Wait before moving back when no reset time was reported", unit: "min" },
   { key: "maxSwitchesPerAgentPerHour", label: "Maximum switches per agent per hour", unit: "count" },
   { key: "circuitBreakerFailures", label: "Failures before a provider is paused", unit: "count" },
   { key: "circuitBreakerWindowSec", label: "…counted within", unit: "min" },
