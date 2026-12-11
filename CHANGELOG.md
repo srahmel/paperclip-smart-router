@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.7 – 2026-12-11
+
+- Docs: the failover JSON example lists `restoreAfterUnknownResetSec`. Verified on Windows and on Linux (node:24-slim): 80 tests pass, typecheck and build succeed.
+
 ## 0.7.6 – 2026-12-11
 
 - When the provider reported no reset time, the router now waits `restoreAfterUnknownResetSec` (default 4 hours, "Wait before moving back when no reset time was reported" in Settings) after the failover before moving agents back. Before, it moved them back as soon as the guessed one-hour cooldown ended, often onto a CLI that was still limited. A reported reset time still allows an immediate restore once it has passed.
