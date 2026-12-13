@@ -92,8 +92,15 @@ const plugin = definePlugin({
           error_family: string | null;
           retry_not_before: string | null;
           provider_failure: { category?: string; retryAt?: string; message?: string } | null;
+          terminal_failure_category: string | null;
+          terminal_failure_title: string | null;
         }>(
-          `SELECT error_code, result_json ->> 'errorFamily' AS error_family, result_json ->> 'retryNotBefore' AS retry_not_before, result_json -> 'providerFailure' AS provider_failure FROM public.heartbeat_runs WHERE id = $1 AND company_id = $2`,
+          `SELECT error_code, result_json ->> 'errorFamily' AS error_family,
+                  result_json ->> 'retryNotBefore' AS retry_not_before,
+                  result_json -> 'providerFailure' AS provider_failure,
+                  result_json #>> '{terminalSessionFailure,category}' AS terminal_failure_category,
+                  result_json #>> '{terminalSessionFailure,title}' AS terminal_failure_title
+             FROM public.heartbeat_runs WHERE id = $1 AND company_id = $2`,
           [runId, companyId],
         );
         return rows[0] ?? null;
@@ -299,6 +306,10 @@ const plugin = definePlugin({
           errorFamily: details?.error_family ?? null,
           retryNotBefore: details?.retry_not_before ?? null,
           providerFailure: details?.provider_failure ?? null,
+          terminalSessionFailure: {
+            category: details?.terminal_failure_category,
+            title: details?.terminal_failure_title,
+          },
         },
         agent,
         task,

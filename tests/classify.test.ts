@@ -64,4 +64,31 @@ describe("limits described in the provider's message", () => {
     const c = classifyRunFailure({ status: "failed", errorCode: "provider_quota", error: "Quota exceeded for model gpt-5.6-sol." }, now);
     assert.equal(c.accountWide, false);
   });
+
+  it("routes the typed Claude five-hour allowance failure through account-wide failover", () => {
+    const input = {
+      status: "failed",
+      errorCode: "acpx_turn_failed",
+      error: "ACP agent reported a terminal limit failure.",
+      terminalSessionFailure: {
+        category: "limit",
+        title: "You've hit your 5-hour limit · resets 5:4***REDACTED***pm (Europe/Berlin)",
+      },
+    };
+
+    const c = classifyRunFailure(input, now);
+    assert.equal(c.kind, "quota_exhausted");
+    assert.equal(c.failoverEligible, true);
+    assert.equal(c.accountWide, true);
+    assert.equal(c.resetAt, null);
+
+    for (const terminalSessionFailure of [
+      undefined,
+      { category: "limit", title: "Context window limit exceeded" },
+      { category: "limit", title: "Configured budget limit reached" },
+      { category: "request", title: input.terminalSessionFailure.title },
+    ]) {
+      assert.equal(classifyRunFailure({ ...input, terminalSessionFailure }, now).failoverEligible, false);
+    }
+  });
 });

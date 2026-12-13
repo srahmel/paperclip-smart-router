@@ -151,6 +151,35 @@ describe("plugin worker", () => {
       }
     });
 
+    it("switches away from Claude when the recorded ACP terminal title confirms an account limit", async () => {
+      const { h, calls, restore } = await autoSetup();
+      const query = h.ctx.db.query.bind(h.ctx.db);
+      Object.assign(h.ctx.db, {
+        query: (sql: string, params: unknown[]) => /FROM public\.heartbeat_runs/.test(sql)
+          ? Promise.resolve([{
+              error_code: "acpx_turn_failed",
+              terminal_failure_category: "limit",
+              terminal_failure_title: "You've hit your 5-hour limit",
+            }])
+          : query(sql, params),
+      });
+      try {
+        await h.emit("agent.run.failed", {
+          ...failed(RUN, "acpx_turn_failed", "ACP agent reported a terminal limit failure."),
+          agentId: agentId(2),
+          issueId: null,
+        }, { companyId: COMPANY });
+
+        const patch = calls.find((call) => call.method === "PATCH");
+        assert.ok(patch, "the agent configuration was changed");
+        assert.ok(patch.url.endsWith(`/api/agents/${agentId(2)}`));
+        assert.equal((patch.body as { adapterType: string }).adapterType, "codex_local");
+        assert.ok(calls.some((call) => call.url.endsWith(`/api/agents/${agentId(2)}/wakeup`)));
+      } finally {
+        restore();
+      }
+    });
+
     it("checks the API key in the background and explains a rejected key", async () => {
       const { h, calls, restore } = await autoSetup();
       try {

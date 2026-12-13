@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.8 – 2026-12-13
+
+- Recognize Claude's account-wide five-hour allowance limit in the typed ACP terminal record even when Paperclip reports `acpx_turn_failed`. Context limits and task budgets keep their existing behavior.
+
 ## 0.7.7 – 2026-12-11
 
 - Docs: the failover JSON example lists `restoreAfterUnknownResetSec`. Verified on Windows and on Linux (node:24-slim): 80 tests pass, typecheck and build succeed.

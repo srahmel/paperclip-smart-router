@@ -13,6 +13,7 @@ export interface RunFailureInput {
   errorFamily?: string | null;
   retryNotBefore?: string | null;
   providerFailure?: { category?: string | null; retryAt?: string | null; message?: string | null } | null;
+  terminalSessionFailure?: { category?: string | null; title?: string | null };
 }
 
 const QUOTA_CODES = new Set(["provider_quota", "native_provider_usage_limit", "quota_exceeded", "usage_limit"]);
@@ -32,6 +33,7 @@ const AUTH_TEXT = /not logged in|please (?:log ?in|sign in)|authentication (?:fa
 
 /** Wording of a limit on the whole subscription (e.g. Codex "You've hit your usage limit"). */
 const ACCOUNT_TEXT = /\byour usage limit|purchase more credits|upgrade (?:to|your) (?:plan|pro|max)|weekly (?:usage )?limit|5[- ]hour limit/i;
+const CLAUDE_ACCOUNT_LIMIT_TITLE = /^you(?:['’]ve| have) hit your 5[- ]hour limit\b/i;
 
 const UNIT_SEC: Record<string, number> = { second: 1, minute: 60, hour: 3600, day: 86400 };
 
@@ -70,9 +72,12 @@ function result(kind: FailureKind, resetAt: string | null, evidence: string): Fa
 }
 
 export function classifyRunFailure(input: RunFailureInput, now: Date = new Date()): FailureClassification {
-  const result_ = classifyCore(input, now);
+  const terminalLimitTitle = input.terminalSessionFailure?.category === "limit"
+    ? input.terminalSessionFailure.title ?? ""
+    : "";
+  const result_ = classifyCore(input, terminalLimitTitle);
   if (result_.kind !== "quota_exhausted" && result_.kind !== "rate_limited") return result_;
-  const text = `${input.error ?? ""} ${input.providerFailure?.message ?? ""}`;
+  const text = `${input.error ?? ""} ${input.providerFailure?.message ?? ""} ${terminalLimitTitle}`;
   return {
     ...result_,
     resetAt: result_.resetAt ?? resetFromText(text, now),
@@ -80,12 +85,11 @@ export function classifyRunFailure(input: RunFailureInput, now: Date = new Date(
   };
 }
 
-function classifyCore(input: RunFailureInput, now: Date): FailureClassification {
+function classifyCore(input: RunFailureInput, terminalLimitTitle: string): FailureClassification {
   const code = (input.errorCode ?? "").trim();
   const family = (input.errorFamily ?? "").trim();
   const category = (input.providerFailure?.category ?? "").trim();
   const resetAt = validIso(input.providerFailure?.retryAt) ?? validIso(input.retryNotBefore);
-  void now;
 
   if (input.status === "cancelled" && !WAIT_CODES.has(code)) return result("task_failure", null, "run cancelled");
   if (WAIT_CODES.has(code)) return { ...result("provider_wait", resetAt, `errorCode=${code}`), providerFault: false };
@@ -102,6 +106,10 @@ function classifyCore(input: RunFailureInput, now: Date): FailureClassification 
   if (MODEL_CODES.has(code)) return result("model_unavailable", null, `errorCode=${code}`);
   if (UNAVAILABLE_CODES.has(code)) return result("provider_unavailable", resetAt, `errorCode=${code}`);
   if (TRANSIENT_CODE.test(code) || family === "transient_upstream") return result("provider_transient", resetAt, `errorCode=${code || family}`);
+
+  if (input.status === "failed" && code === "acpx_turn_failed" && CLAUDE_ACCOUNT_LIMIT_TITLE.test(terminalLimitTitle)) {
+    return result("quota_exhausted", resetAt, "ACP terminal session failure: Claude account allowance");
+  }
 
   // 2b. Any other code whose message says the provider refused the model
   // (Paperclip reports this as adapter_failed or configuration_incomplete).
