@@ -99,15 +99,16 @@ export class HostApi {
     await this.request("POST", agentId, `/config-revisions/${revisionId}/rollback`, {});
   }
 
-  /** Retries the exact failed run on the agent's new configuration. */
-  async retryFailedRun(agentId: string, failedRunId: string): Promise<void> {
+  /** Requests an idempotent retry of the exact failed run on the current configuration. */
+  async retryFailedRun(agentId: string, failedRunId: string): Promise<boolean> {
     if (!UUID.test(failedRunId)) throw new HostApiError("invalid run id", 0);
-    await this.request("POST", agentId, "/wakeup", {
+    const receipt = await this.request<{ status?: string }>("POST", agentId, "/wakeup", {
       source: "on_demand",
       triggerDetail: "manual",
       reason: "retry_failed_run",
       failedRunId,
       idempotencyKey: `smart-router:${failedRunId}`,
     });
+    return receipt?.status !== "skipped";
   }
 }

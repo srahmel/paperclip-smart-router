@@ -2,7 +2,7 @@ import { loginCheckReliable } from "./cli.ts";
 
 /** Failover reasons come from describeBlock: only a limit with a provider reset time is "known". */
 const failoverResetKnown = (reason: string) => /(?:quota cooldown|limited) until /.test(reason) && !/reset unknown/.test(reason);
-import { commit as commitBudget, parseBudget, pruneBudget, release as releaseBudget, reserve, spend, type BudgetState } from "./budget.ts";
+import { canAfford, commit as commitBudget, parseBudget, pruneBudget, release as releaseBudget, reserve, spend, type BudgetState } from "./budget.ts";
 import { classifyRunFailure, type RunFailureInput } from "./classify.ts";
 import { ConfigError, modelOf, parseConfig, providerForAgent } from "./config.ts";
 import {
@@ -28,6 +28,7 @@ export interface AgentSnapshot {
   name?: string;
   adapterType: string;
   adapterConfig?: unknown;
+  hasManagedAiConnection?: boolean;
   status?: string;
 }
 
@@ -206,6 +207,7 @@ export class RouterService {
       lastProviderId: null,
       lastFailedRunId: null,
       lastFailedIssueId: null,
+      pendingAuthRetries: {},
       home: null,
     });
   }
@@ -286,7 +288,7 @@ export class RouterService {
     input: { companyId: string; agentId: string; runId: string; issueId: string | null } & RunFailureInput,
     agent: AgentSnapshot | null,
     task?: TaskContext,
-  ): Promise<{ classification: FailureClassification; provider: ProviderConfig | null; decision: RoutingDecision | null; reconcile: LedgerEntry[] }> {
+  ): Promise<{ classification: FailureClassification; provider: ProviderConfig | null; decision: RoutingDecision | null; reconcile: LedgerEntry[]; authRetryPending: boolean }> {
     return this.mutex.run(async () => {
       const { config, state, budget, ledger } = await this.load();
       const now = this.now();
@@ -314,6 +316,11 @@ export class RouterService {
       let decision: RoutingDecision | null = null;
       if (provider && classification.failoverEligible) {
         decision = decideTarget({ config, state, budget, agentId: input.agentId, now, task, current: { provider, model: agent ? modelOf(agent) : null } });
+      }
+      const authRetryPending = config.mode === "auto" && classification.kind === "auth_expired" &&
+        !agent?.hasManagedAiConnection && !!decision && !!input.issueId;
+      if (authRetryPending && input.issueId && decision) {
+        a.pendingAuthRetries[input.issueId] = { runId: input.runId, requires: decision.requires };
       }
       await this.deps.store.set(KEYS.state, state);
       await this.deps.store.set(KEYS.ledger, ledger);
@@ -361,7 +368,7 @@ export class RouterService {
           detail: { key: entry.key, kind: entry.kind, issueId: entry.issueId },
         });
       }
-      return { classification, provider, decision, reconcile };
+      return { classification, provider, decision, reconcile, authRetryPending };
     });
   }
 
@@ -564,6 +571,8 @@ export class RouterService {
       try {
         const plan = this.buildPlan(config, state, agent, recommendation.providerId, recommendation.model);
         const last = a?.switches.at(-1) ?? null;
+        const failedRunId = a?.lastFailedRunId ?? null;
+        const authRetryPending = !!failedRunId && Object.values(a?.pendingAuthRetries ?? {}).some((retry) => retry.runId === failedRunId);
         out.push({
           ...plan,
           kind: recommendation.kind,
@@ -572,13 +581,60 @@ export class RouterService {
           restoreRevisionId: recommendation.kind === "restore" ? (a?.home?.revisionId ?? null) : null,
           // Exact rollback only when nobody changed the agent since the router's own switch.
           expectedRevisionId: recommendation.kind === "restore" ? (last?.appliedRevisionId ?? null) : null,
-          failedRunId: recommendation.kind === "failover" && a?.lastFailedRunId && a.lastProviderId === plan.fromProviderId ? a.lastFailedRunId : null,
+          failedRunId: recommendation.kind === "failover" && !authRetryPending && a?.lastProviderId === plan.fromProviderId ? failedRunId : null,
         });
       } catch (err) {
         this.deps.log?.("warn", "automatic switch skipped", { agentId: agent.id, error: err instanceof Error ? err.message : String(err) });
       }
     }
     return out;
+  }
+
+  async readyAuthRetries(companyId: string, agents: AgentSnapshot[]) {
+    const { config, state, budget, ledger } = await this.load();
+    if (config.mode !== "auto") return [];
+    const now = this.now();
+    const unsafeIssues = new Set(Object.values(ledger.entries)
+      .filter((entry) => entry.companyId === companyId && (entry.status === "ambiguous" || entry.status === "pending"))
+      .map((entry) => entry.issueId));
+    return agents.flatMap((agent) => {
+      const pending = state.agents[agent.id];
+      if (agent.companyId !== companyId || agent.hasManagedAiConnection || !pending || pending.activeRunIds.length ||
+          agent.status === "terminated" || agent.status === "paused") return [];
+      const current = this.current(config, agent);
+      if (!current || this.currentBlock(state, current, now)) return [];
+      const { provider } = current;
+      if (provider.paid && canAfford(config.paidApi, budget, agent.id, provider.estimatedCostPerRunUsd ?? 0, now) !== true) return [];
+      return Object.entries(pending.pendingAuthRetries).flatMap(([issueId, retry]) => {
+        const { requires } = effectivePolicy(config, agent.id, { requires: retry.requires });
+        if (unsafeIssues.has(issueId) || !requires.every((capability) => provider.capabilities.includes(capability))) return [];
+        return [{ agent, issueId, runId: retry.runId, providerId: provider.id }];
+      });
+    });
+  }
+
+  async finishAuthRetry(input: { agent: AgentSnapshot; issueId: string; runId: string; providerId: string }, queued: boolean) {
+    await this.mutex.run(async () => {
+      const { agent, issueId, runId, providerId } = input;
+      const state = parseState(await this.deps.store.get(KEYS.state));
+      const owner = state.agents[agent.id];
+      if (owner?.pendingAuthRetries[issueId]?.runId !== runId) return;
+      delete owner.pendingAuthRetries[issueId];
+      if (owner.lastFailedRunId === runId) {
+        owner.lastFailedRunId = null;
+        owner.lastFailedIssueId = null;
+      }
+      await this.deps.store.set(KEYS.state, state);
+      if (queued) await this.emit({
+        type: "run_retry_queued",
+        companyId: agent.companyId,
+        agentId: agent.id,
+        providerId,
+        runId,
+        summary: `${agent.name ?? agent.id}: queued the interrupted task after an eligible AI connection became available`,
+        detail: { issueId },
+      });
+    });
   }
 
   async recordAutoSkip(companyId: string, agent: AgentSnapshot, reason: string): Promise<void> {

@@ -68,7 +68,7 @@ Key rotation: run the script again before the key expires; it binds the new secr
 - **Auto mode**: nothing to do. Each automatic switch appears in the agent's Paperclip activity, in the Activity tab and as a new configuration revision. If an agent's configuration was edited after an automatic switch, the router does not restore it automatically; use **Restore** or edit the agent.
 - **Recommendation shown (assist mode)**: open the Agents tab and read the reason and warnings, then click **Switch**. Optionally wake the agent so the interrupted task continues right away. The manual wake also skips Paperclip's per-agent wait for the old provider's reset.
 - **Provider back**: after the cooldown expires (checked every minute), idle agents get a **Restore** recommendation. Restore rolls back to the configuration revision recorded before the failover.
-- **Login expired**: sign the CLI in again on the host with its own supported login command, then click **Mark fixed** for that provider.
+- **Host CLI login expired**: in auto mode, the router retries the interrupted task when an eligible connection returns. It checks for a newer attempt, changes in task assignment or status, and unresolved external actions before requesting the retry. If the CLI really needs a new login and no fallback is available, sign it in on the host and use **Full test** or **Mark fixed**.
 - **Action ledger**: when a task is blocked for reconciliation, check the target system and choose **It happened** or **Safe to retry**, then unblock the task in Paperclip.
 
 ## Upgrade

@@ -23,6 +23,7 @@ export function parseState(raw: unknown): RouterState {
     agents[key] = {
       ...agent,
       home: agent.home ?? null,
+      pendingAuthRetries: { ...agent.pendingAuthRetries },
       switches: (agent.switches ?? []).map((sw) => ({
         ...sw,
         fromModel: sw.fromModel ?? null,

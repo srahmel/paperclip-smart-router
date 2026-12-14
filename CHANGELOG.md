@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.10 – 2026-12-14
+
+- In automatic mode, keep task runs blocked by host CLI authentication eligible for an exact retry when a compatible connection becomes available. Recoveries can trigger the retry immediately, including when the existing provider accepts work again.
+- Verify that the failed run still owns the open task before retrying. Leave newer attempts, private conversations, and unresolved external actions to Paperclip and their owners.
+- Retry the maintenance job once when it conflicts with another invocation's scope. Persistent errors remain visible in Paperclip's job history.
+
 ## 0.7.9 – 2026-12-14
 
 - Reconcile the router's active-run cache with Paperclip before switching and during maintenance. Completed runs cannot block failover after a missed end event, and live runs remain protected even if their start event was missed.

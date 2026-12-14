@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 import { createTestHarness } from "@paperclipai/plugin-sdk/testing";
 import manifest from "../src/manifest.ts";
 import plugin from "../src/worker.ts";
-import { agentId, COMPANY } from "./helpers.ts";
+import { agentId, codexAgent, COMPANY } from "./helpers.ts";
 
 const ISSUE = "22222222-2222-4222-8222-222222222222";
 const USER = { actor: { type: "user" as const, userId: "user-1" }, companyId: COMPANY };
@@ -121,10 +121,15 @@ describe("plugin worker", () => {
       const calls: Array<{ method: string; url: string; auth: string | undefined; body: unknown }> = [];
       const original = globalThis.fetch;
       globalThis.fetch = (async (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => {
-        calls.push({ method: init.method, url, auth: init.headers.Authorization, body: init.body ? JSON.parse(init.body) : null });
+        const body = init.body ? JSON.parse(init.body) : null;
+        calls.push({ method: init.method, url, auth: init.headers.Authorization, body });
         const json = (data: unknown) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
         if (url.endsWith("/configuration")) return json({ configurationRevision: "cfg-1" });
         if (url.endsWith("/config-revisions")) return json([{ id: REV_BEFORE, createdAt: "2026-12-10T09:00:00.000Z" }]);
+        if (init.method === "PATCH") {
+          const current = await h.ctx.agents.get(new URL(url).pathname.split("/").at(-1)!, COMPANY);
+          if (current) h.seed({ agents: [{ ...current, adapterType: body.adapterType, adapterConfig: { ...current.adapterConfig, ...body.adapterConfig } }] });
+        }
         return json({});
       }) as never;
       return { h, calls, restore: () => { globalThis.fetch = original; } };
@@ -146,6 +151,106 @@ describe("plugin worker", () => {
         assert.ok(h.activity.some((a) => /switched automatically from codex \/ gpt-6\.2-sol to codex \/ gpt-5\.6-sol/.test(a.message)));
         const everything = JSON.stringify([events, h.activity, h.logs, h.dbExecutes]);
         assert.ok(!everything.includes(KEY), "the API key never appears in events, activity, logs or the audit table");
+      } finally {
+        restore();
+      }
+    });
+
+    async function authRecoverySetup(withFallback = false) {
+      const { h, calls, restore } = await autoSetup();
+      const config = await h.getData<Record<string, unknown>>("config", {});
+      await h.performAction("save-config", { config: { ...config, defaultChain: withFallback ? ["codex", "claude"] : ["codex"] } }, USER);
+      if (!withFallback) h.seed({ agents: [codexAgent(2, { status: "idle" })] as never });
+      const latest = { id: RUN, agentId: agentId(1), status: "failed", retryOfRunId: null };
+      const query = h.ctx.db.query.bind(h.ctx.db);
+      Object.assign(h.ctx.db, {
+        query: (sql: string, params: unknown[]) => {
+          if (!sql.includes('retry_of_run_id AS "retryOfRunId"')) return query(sql, params);
+          assert.deepEqual(params, [COMPANY, ISSUE]);
+          return Promise.resolve([latest]);
+        },
+      });
+      const fail = () => h.emit("agent.run.failed", failed(RUN, "refresh_token_invalidated", "OpenAI login expired"), { companyId: COMPANY });
+      const recover = () => h.emit("agent.run.finished", { status: "succeeded", runId: "recovery-probe", agentId: agentId(2) }, { companyId: COMPANY });
+      return { h, calls, restore, latest, fail, recover };
+    }
+
+    it("retries once on the same connection when it recovers after no fallback was available", async () => {
+      const { h, calls, restore, fail, recover } = await authRecoverySetup();
+      try {
+        await fail();
+        assert.ok(!calls.some((call) => call.method === "POST" || call.method === "PATCH"));
+        assert.ok(h.activity.some((event) => /No eligible fallback.*retry the task/.test(event.message)));
+        await recover();
+        await h.runJob("maintenance");
+        await recover();
+        const wakes = calls.filter((call) => call.url.endsWith("/wakeup"));
+        assert.equal(wakes.length, 1);
+        assert.ok(wakes[0].url.endsWith(`/api/agents/${agentId(1)}/wakeup`));
+        assert.deepEqual(wakes[0].body, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", failedRunId: RUN, idempotencyKey: `smart-router:${RUN}` });
+        assert.ok(!calls.some((call) => call.method === "PATCH"));
+        const events = await h.getData<Array<{ type: string; runId: string }>>("events", { companyId: COMPANY });
+        assert.ok(events.some((event) => event.type === "run_retry_queued" && event.runId === RUN));
+      } finally {
+        restore();
+      }
+    });
+
+    it("drops the old authentication failure when another run has already taken over", async () => {
+      const { h, calls, restore, latest, fail, recover } = await authRecoverySetup();
+      try {
+        await fail();
+        latest.id = "newer-run";
+        await recover();
+        await h.runJob("maintenance");
+        assert.ok(!calls.some((call) => call.url.endsWith("/wakeup")));
+      } finally {
+        restore();
+      }
+    });
+
+    it("switches and retries after a compatible fallback passes its login test", async () => {
+      const { h, calls, restore, fail } = await authRecoverySetup(true);
+      try {
+        await h.performAction("record-cli-login", { adapterType: "claude_local", source: "full_test", signal: "absent" }, USER);
+        await fail();
+        assert.ok(!calls.some((call) => call.method === "POST" || call.method === "PATCH"));
+        await h.performAction("record-cli-login", { adapterType: "claude_local", source: "full_test", signal: "present" }, USER);
+        const writes = calls.filter((call) => call.method === "PATCH" || call.method === "POST");
+        assert.deepEqual(writes.map((call) => call.method), ["PATCH", "POST"]);
+        assert.equal((writes[0].body as { adapterType?: string }).adapterType, "claude_local");
+        assert.equal((writes[1].body as { failedRunId?: string }).failedRunId, RUN);
+      } finally {
+        restore();
+      }
+    });
+
+    it("keeps a task with an unresolved external action out of the automatic retry", async () => {
+      const { h, calls, restore, fail, recover } = await authRecoverySetup();
+      try {
+        await h.executeTool("action_ledger_begin", { issueId: ISSUE, key: "external-update", kind: "external_record", summary: "Update the external record" },
+          { agentId: agentId(1), runId: RUN, companyId: COMPANY });
+        await fail();
+        await recover();
+        assert.ok(!calls.some((call) => call.url.endsWith("/wakeup")));
+        assert.equal((await h.ctx.issues.get(ISSUE, COMPANY))?.status, "blocked");
+      } finally {
+        restore();
+      }
+    });
+
+    it("retries a transient host scope collision during maintenance", async () => {
+      const { h, calls, restore } = await autoSetup();
+      const list = h.ctx.companies.list.bind(h.ctx.companies);
+      let attempts = 0;
+      Object.assign(h.ctx.companies, { list: async () => {
+        if (++attempts === 1) throw new Error("Missing or unknown invocation scope");
+        return list();
+      } });
+      try {
+        await h.runJob("maintenance");
+        assert.equal(attempts, 2);
+        assert.ok(calls.some((call) => call.url.endsWith("/configuration")));
       } finally {
         restore();
       }

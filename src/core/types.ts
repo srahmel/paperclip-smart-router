@@ -210,6 +210,7 @@ export interface AgentRoutingState {
   lastProviderId: string | null;
   lastFailedRunId: string | null;
   lastFailedIssueId: string | null;
+  pendingAuthRetries: Record<string, { runId: string; requires: Capability[] }>;
   /** Where the agent ran before its first failover; restored when available. */
   home: HomeTarget | null;
 }
@@ -266,6 +267,7 @@ export interface RoutingEvent {
     | "ledger_reconcile"
     | "config_changed"
     | "auto_switch_skipped"
+    | "run_retry_queued"
     | "cli_login_checked"
     | "provider_reset";
   companyId: string | null;

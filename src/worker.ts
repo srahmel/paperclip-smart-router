@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { definePlugin, runWorker, type PluginContext, type PluginEvent } from "@paperclipai/plugin-sdk";
 import { ConfigError, modelOf } from "./core/config.ts";
 import { LedgerError } from "./core/ledger.ts";
@@ -35,12 +36,14 @@ function toSnapshot(agent: unknown): AgentSnapshot | null {
   if (!agent || typeof agent !== "object") return null;
   const a = agent as Record<string, unknown>;
   if (typeof a.id !== "string" || typeof a.companyId !== "string" || typeof a.adapterType !== "string") return null;
+  const runtime = a.runtimeConfig as { aiConnection?: unknown } | null | undefined;
   return {
     id: a.id,
     companyId: a.companyId,
     name: typeof a.name === "string" ? a.name : undefined,
     adapterType: a.adapterType,
     adapterConfig: a.adapterConfig,
+    hasManagedAiConnection: !!runtime?.aiConnection,
     status: typeof a.status === "string" ? a.status : undefined,
   };
 }
@@ -121,6 +124,7 @@ const plugin = definePlugin({
     // ------------------------------------------------------ automatic mode
 
     type AutoAction = Awaited<ReturnType<RouterService["autoActions"]>>[number];
+    type AuthRetry = Awaited<ReturnType<RouterService["readyAuthRetries"]>>[number];
 
     /** API client for one company, or the reason automatic switching is unavailable. */
     const hostApi = async (companyId: string): Promise<{ api: HostApi } | { error: string }> => {
@@ -178,15 +182,45 @@ const plugin = definePlugin({
         message: `Smart Router: ${action.kind === "restore" ? "returned" : "switched"} automatically from ${describeTarget(record.fromProviderId, record.fromModel)} to ${describeTarget(record.toProviderId, record.toModel)}. ${action.reason}`,
         metadata: { ...record },
       });
-      if (action.kind === "failover" && action.failedRunId) {
+      if (action.failedRunId) {
         try {
           await api.retryFailedRun(fresh.id, action.failedRunId);
         } catch (err) {
-          // Paperclip still retries the task on its own schedule.
           await service.recordAutoSkip(companyId, fresh, `The interrupted run could not be retried right away (${err instanceof Error ? redactText(err.message, 200) : "error"}).`);
         }
       }
       return true;
+    };
+
+    const retryAuthFailure = async (api: HostApi, companyId: string, retry: AuthRetry) => {
+      const { agent, issueId, runId } = retry;
+      const [issue, [latest]] = await Promise.all([
+        ctx.issues.get(issueId, companyId),
+        ctx.db.query<{ id: string; agentId: string; status: string; retryOfRunId: string | null }>(
+          `SELECT id, agent_id AS "agentId", status, retry_of_run_id AS "retryOfRunId"
+             FROM public.heartbeat_runs
+            WHERE company_id = $1 AND COALESCE(issue_id::text, native_issue_id::text,
+              NULLIF(context_snapshot ->> 'issueId', ''), NULLIF(context_snapshot ->> 'taskId', '')) = $2
+            ORDER BY created_at DESC, id DESC LIMIT 1`,
+          [companyId, issueId],
+        ),
+      ]);
+      // A newer run, reassignment, closed task or already retried run takes precedence.
+      if (!issue || issue.assigneeAgentId !== agent.id || issue.conversationAgentId ||
+          issue.status === "done" || issue.status === "cancelled" ||
+          latest?.id !== runId || latest.agentId !== agent.id || latest.status !== "failed" || latest.retryOfRunId) {
+        await service.finishAuthRetry(retry, false);
+        return;
+      }
+      if (issue.status !== "todo" && issue.status !== "in_progress") return;
+
+      const fresh = await getAgent(agent.id, companyId);
+      if (!fresh || fresh.adapterType !== agent.adapterType || modelOf(fresh) !== modelOf(agent)) return;
+      if (await reconcileRunningRuns(companyId, [agent.id])) return;
+      if ((await service.readyAuthRetries(companyId, [fresh])).some((ready) => ready.runId === runId) &&
+          await api.retryFailedRun(agent.id, runId)) {
+        await service.finishAuthRetry(retry, true);
+      }
     };
 
     /** Turns a Paperclip API failure into an operator-facing message; a rejected key gets a clear hint. */
@@ -224,27 +258,31 @@ const plugin = definePlugin({
     };
 
     const sweeps = new Map<string, Promise<void>>();
-    /** Applies pending automatic switches for a company; one sweep at a time per company. */
+    /** Applies switches and retries without overlapping sweeps for the same company. */
     const sweep = (companyId: string): Promise<void> => {
       const previous = sweeps.get(companyId) ?? Promise.resolve();
-      const next = previous.then(async () => {
-        const agents = (await ctx.agents.list({ companyId, limit: 500 })).map(toSnapshot).filter((a): a is AgentSnapshot => a !== null);
+      const listAgents = async () => (await ctx.agents.list({ companyId, limit: 500 })).map(toSnapshot).filter((a) => a !== null);
+      const next = previous.catch(() => {}).then(async () => {
+        const agents = await listAgents();
         await reconcileRunningRuns(companyId, agents.map((agent) => agent.id));
         if ((await service.config()).mode !== "auto") return;
         const actions = await service.autoActions(companyId, agents);
-        if (!actions.length) {
+        let retries = await service.readyAuthRetries(companyId, agents);
+        if (!actions.length && !retries.length) {
           await checkKey(companyId, agents);
           return;
         }
         const access = await hostApi(companyId);
         if ("error" in access) {
           service.autoStatus = { ready: false, detail: access.error };
-          ctx.logger.warn("automatic switching unavailable", { reason: access.error, pending: actions.length });
+          ctx.logger.warn("automatic routing unavailable", { reason: access.error, pending: actions.length + retries.length });
           return;
         }
+        let switched = false;
         for (const action of actions) {
           try {
             if (await executeAuto(access.api, companyId, action)) {
+              switched = true;
               service.autoStatus = { ready: true, detail: "Last automatic switch succeeded." };
             }
           } catch (err) {
@@ -253,8 +291,16 @@ const plugin = definePlugin({
             ctx.logger.error("automatic switch failed", { agentId: action.agent.id, error: detail });
           }
         }
-      }).catch((err) => {
-        ctx.logger.error("automatic switching sweep failed", { error: redactText(String(err), 200) });
+        if (switched) retries = await service.readyAuthRetries(companyId, await listAgents());
+        for (const retry of retries) {
+          try {
+            await retryAuthFailure(access.api, companyId, retry);
+          } catch (err) {
+            ctx.logger.warn("automatic run retry failed", { runId: retry.runId, error: describeApiError(err, "Paperclip could not queue the interrupted run") });
+          }
+        }
+      }).finally(() => {
+        if (sweeps.get(companyId) === next) sweeps.delete(companyId);
       });
       sweeps.set(companyId, next);
       return next;
@@ -279,6 +325,7 @@ const plugin = definePlugin({
       const p = event.payload;
       if (!p.runId || !p.agentId) return;
       await service.recordRunSucceeded({ companyId: event.companyId, agentId: p.agentId, runId: p.runId }, await getAgent(p.agentId, event.companyId));
+      if ((await service.config()).mode === "auto") await sweep(event.companyId);
     }));
 
     ctx.events.on("agent.run.cancelled", guarded("run.cancelled", async (event) => {
@@ -294,6 +341,7 @@ const plugin = definePlugin({
         return;
       }
       await service.recordRunEnded({ companyId: event.companyId, agentId: p.agentId, runId: p.runId });
+      if ((await service.config()).mode === "auto") await sweep(event.companyId);
     }));
 
     ctx.events.on("agent.run.failed", guarded("run.failed", async (event) => {
@@ -334,7 +382,7 @@ const plugin = definePlugin({
           entityId: p.agentId,
           message: target
             ? `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. Next target: ${target}. ${auto ? "Switching automatically." : "Confirm the switch on the Smart Router page."}`
-            : `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. No eligible fallback; Paperclip waits for the reset.`,
+            : `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. No eligible fallback. ${result.authRetryPending ? "The router will retry the task when an eligible connection returns." : "Waiting until a provider becomes available."}`,
           metadata: { runId: p.runId, kind: result.classification.kind, resetAt: result.classification.resetAt, recommended: target ?? null },
         });
       }
@@ -358,10 +406,24 @@ const plugin = definePlugin({
       }
     };
 
-    ctx.jobs.register(JOB_MAINTENANCE, async () => {
+    const maintain = async () => {
       await service.tick();
-      const companies = await ctx.companies.list().catch(() => []);
-      for (const company of companies) await sweep(company.id);
+      const companies = await ctx.companies.list();
+      const results = await Promise.allSettled(companies.map((company) => sweep(company.id)));
+      const failed = results.find((result) => result.status === "rejected");
+      if (failed) throw failed.reason;
+    };
+
+    ctx.jobs.register(JOB_MAINTENANCE, async () => {
+      try {
+        await maintain();
+      } catch (err) {
+        // An unscoped job can collide with an active company invocation.
+        // Give that invocation time to finish, then let the host check scope again.
+        if (!(err instanceof Error) || err.message !== "Missing or unknown invocation scope") throw err;
+        await delay(500);
+        await maintain();
+      }
     });
 
     // ------------------------------------------------------------- UI data
@@ -395,8 +457,9 @@ const plugin = definePlugin({
     action("save-config", async (params, { actor }) => service.saveConfig(params.config, requireUser(actor)));
     action("set-provider-enabled", async (params, { actor }) =>
       service.setProviderEnabled(str(params, "providerId", PROVIDER_ID), params.enabled === true, requireUser(actor)));
-    action("reset-provider", async (params, { actor }) => {
+    action("reset-provider", async (params, { actor, companyId }) => {
       await service.resetProviderState(str(params, "providerId", PROVIDER_ID), requireUser(actor));
+      if (companyId) await sweep(companyId);
       return { ok: true };
     });
     action("plan-switch", async (params, { actor, companyId }) => {
@@ -440,11 +503,13 @@ const plugin = definePlugin({
       });
       return record;
     });
-    action("record-cli-login", async (params, { actor }) => {
+    action("record-cli-login", async (params, { actor, companyId }) => {
       const userId = requireUser(actor);
       const signal = params.signal === "present" || params.signal === "absent" ? params.signal : "unknown";
       const source = params.source === "full_test" ? "full_test" : "quick_check";
-      return { changed: await service.recordCliLogin(str(params, "adapterType", /^[a-z0-9_]{1,64}$/), signal, userId, source) };
+      const changed = await service.recordCliLogin(str(params, "adapterType", /^[a-z0-9_]{1,64}$/), signal, userId, source);
+      if (signal === "present" && changed.length && companyId) await sweep(companyId);
+      return { changed };
     });
     action("ledger-resolve", async (params, { actor, companyId }) => {
       const userId = requireUser(actor);
