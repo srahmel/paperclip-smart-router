@@ -229,6 +229,31 @@ export class RouterService {
     });
   }
 
+  async reconcileRunningRuns(
+    companyId: string,
+    agentIds: string[],
+    readRunningRuns: () => Promise<Array<{ agentId: string; runId: string }>>,
+  ): Promise<boolean> {
+    if (!agentIds.length) return false;
+    return this.mutex.run(async () => {
+      // Keep event handlers from changing the cache between the read and its reconciliation.
+      const runningByAgent = new Map(agentIds.map((id) => [id, [] as string[]]));
+      const running = await readRunningRuns();
+      for (const { agentId, runId } of running) runningByAgent.get(agentId)?.push(runId);
+
+      const state = parseState(await this.deps.store.get(KEYS.state));
+      let changed = false;
+      for (const [agentId, runIds] of runningByAgent) {
+        const previous = state.agents[agentId]?.activeRunIds ?? [];
+        if (previous.length === runIds.length && runIds.every((id) => previous.includes(id))) continue;
+        this.agentState(state, agentId, companyId).activeRunIds = runIds;
+        changed = true;
+      }
+      if (changed) await this.deps.store.set(KEYS.state, state);
+      return running.length > 0;
+    });
+  }
+
   async recordRunSucceeded(input: { companyId: string; agentId: string; runId: string }, agent: AgentSnapshot | null): Promise<void> {
     await this.mutex.run(async () => {
       const { config, state } = await this.load();

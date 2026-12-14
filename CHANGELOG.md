@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.9 – 2026-12-14
+
+- Reconcile the router's active-run cache with Paperclip before switching and during maintenance. Completed runs cannot block failover after a missed end event, and live runs remain protected even if their start event was missed.
+
 ## 0.7.8 – 2026-12-13
 
 - Recognize Claude's account-wide five-hour allowance limit in the typed ACP terminal record even when Paperclip reports `acpx_turn_failed`. Context limits and task budgets keep their existing behavior.

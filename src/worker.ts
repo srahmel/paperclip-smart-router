@@ -84,6 +84,13 @@ const plugin = definePlugin({
       }
     };
 
+    const reconcileRunningRuns = (companyId: string, agentIds: string[]) =>
+      service.reconcileRunningRuns(companyId, agentIds, () => ctx.db.query<{ agentId: string; runId: string }>(
+        `SELECT agent_id AS "agentId", id AS "runId" FROM public.heartbeat_runs
+          WHERE company_id = $1 AND agent_id = ANY(string_to_array($2, ',')::uuid[]) AND status = 'running'`,
+        [companyId, agentIds.join(",")],
+      ));
+
     /** Reads the provider facts Paperclip recorded on the run (reset times, typed failure). */
     const runDetails = async (runId: string, companyId: string) => {
       try {
@@ -136,13 +143,14 @@ const plugin = definePlugin({
     const executeAuto = async (api: HostApi, companyId: string, action: AutoAction) => {
       const fresh = await getAgent(action.agent.id, companyId);
       // The agent changed since the plan was made (e.g. edited by a person): re-plan next time.
-      if (!fresh || fresh.adapterType !== action.agent.adapterType || modelOf(fresh) !== modelOf(action.agent)) return;
+      if (!fresh || fresh.adapterType !== action.agent.adapterType || modelOf(fresh) !== modelOf(action.agent)) return false;
 
       const before = await api.latestRevisionId(fresh.id);
       if (action.kind === "restore" && action.expectedRevisionId && before !== action.expectedRevisionId) {
         await service.abandonHome(companyId, fresh, "The agent's configuration was changed after the automatic switch, so it is not restored automatically.");
-        return;
+        return false;
       }
+      if (await reconcileRunningRuns(companyId, [fresh.id])) return false;
       if (action.kind === "restore" && action.restoreRevisionId) {
         await api.rollback(fresh.id, action.restoreRevisionId);
       } else {
@@ -178,6 +186,7 @@ const plugin = definePlugin({
           await service.recordAutoSkip(companyId, fresh, `The interrupted run could not be retried right away (${err instanceof Error ? redactText(err.message, 200) : "error"}).`);
         }
       }
+      return true;
     };
 
     /** Turns a Paperclip API failure into an operator-facing message; a rejected key gets a clear hint. */
@@ -219,8 +228,9 @@ const plugin = definePlugin({
     const sweep = (companyId: string): Promise<void> => {
       const previous = sweeps.get(companyId) ?? Promise.resolve();
       const next = previous.then(async () => {
-        if ((await service.config()).mode !== "auto") return;
         const agents = (await ctx.agents.list({ companyId, limit: 500 })).map(toSnapshot).filter((a): a is AgentSnapshot => a !== null);
+        await reconcileRunningRuns(companyId, agents.map((agent) => agent.id));
+        if ((await service.config()).mode !== "auto") return;
         const actions = await service.autoActions(companyId, agents);
         if (!actions.length) {
           await checkKey(companyId, agents);
@@ -234,8 +244,9 @@ const plugin = definePlugin({
         }
         for (const action of actions) {
           try {
-            await executeAuto(access.api, companyId, action);
-            service.autoStatus = { ready: true, detail: "Last automatic switch succeeded." };
+            if (await executeAuto(access.api, companyId, action)) {
+              service.autoStatus = { ready: true, detail: "Last automatic switch succeeded." };
+            }
           } catch (err) {
             const detail = describeApiError(err, "Automatic switch failed");
             service.autoStatus = { ready: false, detail };
@@ -349,7 +360,6 @@ const plugin = definePlugin({
 
     ctx.jobs.register(JOB_MAINTENANCE, async () => {
       await service.tick();
-      if ((await service.config()).mode !== "auto") return;
       const companies = await ctx.companies.list().catch(() => []);
       for (const company of companies) await sweep(company.id);
     });
@@ -397,6 +407,7 @@ const plugin = definePlugin({
       const kind = params.kind === "restore" ? "restore" : "failover";
       const target = params.targetProviderId === undefined ? undefined : str(params, "targetProviderId", PROVIDER_ID);
       const targetModel = typeof params.targetModel === "string" && MODEL.test(params.targetModel) ? params.targetModel : null;
+      await reconcileRunningRuns(companyId, [agent.id]);
       const plan = await service.planSwitch({ agent, targetProviderId: target, targetModel, kind });
       return { ...plan, restoreRevisionId: kind === "restore" ? await service.restoreRevision(agent.id) : null };
     });

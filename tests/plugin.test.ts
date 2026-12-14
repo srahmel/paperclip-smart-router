@@ -155,7 +155,7 @@ describe("plugin worker", () => {
       const { h, calls, restore } = await autoSetup();
       const query = h.ctx.db.query.bind(h.ctx.db);
       Object.assign(h.ctx.db, {
-        query: (sql: string, params: unknown[]) => /FROM public\.heartbeat_runs/.test(sql)
+        query: (sql: string, params: unknown[]) => sql.startsWith("SELECT error_code")
           ? Promise.resolve([{
               error_code: "acpx_turn_failed",
               terminal_failure_category: "limit",
@@ -175,6 +175,60 @@ describe("plugin worker", () => {
         assert.ok(patch.url.endsWith(`/api/agents/${agentId(2)}`));
         assert.equal((patch.body as { adapterType: string }).adapterType, "codex_local");
         assert.ok(calls.some((call) => call.url.endsWith(`/api/agents/${agentId(2)}/wakeup`)));
+      } finally {
+        restore();
+      }
+    });
+
+    it("repairs the active-run cache during maintenance and switches only the idle agent", async () => {
+      const { h, calls, restore } = await autoSetup();
+      const query = h.ctx.db.query.bind(h.ctx.db);
+      const busyRun = { agentId: agentId(1), runId: "busy-run" };
+      let running = [busyRun, { agentId: agentId(2), runId: "old-run" }];
+      Object.assign(h.ctx.db, {
+        query: (sql: string, params: unknown[]) => {
+          if (!sql.includes("status = 'running'")) return query(sql, params);
+          assert.equal(params[0], COMPANY);
+          return Promise.resolve(running.filter((run) => String(params[1]).split(",").includes(run.agentId)));
+        },
+      });
+      try {
+        await h.emit("agent.run.started", { runId: "old-run", agentId: agentId(2) }, { companyId: COMPANY });
+        await h.emit("agent.run.failed", {
+          ...failed(RUN, "provider_quota", "Account quota exceeded"),
+          agentId: agentId(2),
+        }, { companyId: COMPANY });
+        assert.ok(!calls.some((call) => call.method === "PATCH"));
+
+        // Paperclip cancelled the old run, but its end event never reached the router.
+        // The genuinely running agent has no start event in the router either.
+        running = [busyRun];
+        await h.runJob("maintenance");
+        assert.deepEqual(calls.filter((call) => call.method === "PATCH").map((call) => call.url), [
+          `http://127.0.0.1:3100/api/agents/${agentId(2)}`,
+        ]);
+        const overview = await h.getData<{ agents: Array<{ agentId: string; activeRuns: number }> }>("overview", { companyId: COMPANY });
+        assert.equal(overview.agents.find((agent) => agent.agentId === agentId(2))?.activeRuns, 0);
+        assert.equal(overview.agents.find((agent) => agent.agentId === agentId(1))?.activeRuns, 1);
+        await assert.rejects(h.performAction("plan-switch", { agentId: agentId(1), kind: "failover" }, USER), /has an active run/);
+      } finally {
+        restore();
+      }
+    });
+
+    it("rechecks before applying a switch when another run starts after planning", async () => {
+      const { h, calls, restore } = await autoSetup();
+      const query = h.ctx.db.query.bind(h.ctx.db);
+      Object.assign(h.ctx.db, {
+        query: (sql: string, params: unknown[]) => {
+          if (!sql.includes("status = 'running'")) return query(sql, params);
+          return Promise.resolve(params[1] === agentId(1) ? [{ agentId: agentId(1), runId: "new-run" }] : []);
+        },
+      });
+      try {
+        await h.emit("agent.run.failed", failed(RUN, "provider_quota", "Quota exceeded for this model"), { companyId: COMPANY });
+        assert.ok(calls.some((call) => call.method === "GET"), "an automatic switch was planned");
+        assert.ok(!calls.some((call) => call.method === "PATCH" || call.method === "POST"));
       } finally {
         restore();
       }
