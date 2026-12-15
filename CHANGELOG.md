@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.13 – 2026-12-15
+
+- Show which alternative providers are eligible for each agent and why enabled alternatives are excluded.
+- Retry a scheduled check that overlaps another Paperclip invocation. Show persistent maintenance errors on the Agents tab.
+
 ## 0.7.12 – 2026-12-15
 
 - Retry transient host errors and refresh a stale configuration before switching. Check the saved configuration when a write response is lost.

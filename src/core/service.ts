@@ -16,7 +16,7 @@ import {
   type LedgerState,
 } from "./ledger.ts";
 import { redactText, redactValue } from "./redact.ts";
-import { decideTarget, effectivePolicy, sameTarget, type RoutingDecision, type TaskContext } from "./select.ts";
+import { decide, decideTarget, effectivePolicy, sameTarget, type RoutingDecision, type TaskContext } from "./select.ts";
 import { applyFailure, applySuccess, describeBlock, expireCooldowns, parseState, profileState, providerBlock, providerState, resetProvider, unavailability, type Unavailability } from "./state.ts";
 import { Mutex, type DocumentStore } from "./store.ts";
 import { buildSwitchPlan, PlanError, type SwitchPlan } from "./switch-plan.ts";
@@ -504,6 +504,9 @@ export class RouterService {
   private agentRow(config: RouterConfig, state: RouterState, budget: BudgetState, agent: AgentSnapshot, now: Date) {
     const a = state.agents[agent.id];
     const { current, blocked, decision, recommendation } = this.nextAction(config, state, budget, agent, now);
+    const enabled = new Set(config.providers.filter((provider) => provider.enabled).map((provider) => provider.id));
+    const fallbacks = decide({ config, state, budget, agentId: agent.id, now }).evaluated.filter((option) =>
+      option.providerId !== current?.provider.id && enabled.has(option.providerId));
     return {
       agentId: agent.id,
       name: agent.name ?? agent.id,
@@ -512,6 +515,7 @@ export class RouterService {
       currentProviderId: current?.provider.id ?? null,
       currentBlocked: blocked ? describeBlock(blocked) : null,
       activeRuns: a?.activeRunIds.length ?? 0,
+      fallbacks,
       recommendation,
       hold: recommendation ? this.switchHold(config, a, now, recommendation.kind) : null,
       decision,

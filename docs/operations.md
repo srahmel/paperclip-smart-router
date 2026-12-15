@@ -65,6 +65,8 @@ Key rotation: run the script again before the key expires; it binds the new secr
 
 ## Day-to-day use
 
+- **Other providers** on the Agents tab shows eligibility under the agent's routing policy. Expand the list to see why an enabled alternative is unavailable. Individual tasks can require additional capabilities.
+
 - **Auto mode**: nothing to do. Each automatic switch appears in the agent's Paperclip activity, in the Activity tab and as a new configuration revision. If an agent's configuration was edited after an automatic switch, the router does not restore it automatically; use **Restore** or edit the agent.
 - **Automatic recovery**: temporary API errors are retried. If Paperclip omits an API-only binding, the router repairs it only while its own saved revision is still current. The router resumes the interrupted run once the switch is verified.
 - **Routing needs help**: if a task cannot continue automatically, the router creates one high-priority follow-up per interrupted run for the agent's manager, when available. The original task keeps its status and assignment. If the board API cannot create the follow-up, the router posts the escalation on the original task through the plugin account.

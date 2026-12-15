@@ -64,6 +64,16 @@ describe("plugin worker", () => {
     assert.ok(h.dbQueries.some((q) => /FROM public\.heartbeat_runs/.test(q.sql)), "reads reset facts from the run record");
   });
 
+  it("explains an ineligible fallback before the current provider fails", async () => {
+    const h = await setup();
+    const overview = await h.getData<{ agents: Array<{ agentId: string; fallbacks: Array<{ providerId: string; eligible: boolean; reasons: string[] }> }> }>("overview", { companyId: COMPANY });
+    const coder = overview.agents.find((agent) => agent.agentId === agentId(1));
+    assert.deepEqual(coder?.fallbacks, [
+      { providerId: "claude", eligible: true, reasons: [] },
+      { providerId: "gemini", eligible: false, reasons: ["missing capabilities: connector_tools"] },
+    ]);
+  });
+
   it("plans a permission-neutral switch and records it for a board user only", async () => {
     const h = await setup();
     await h.emit("agent.run.failed", failed("run-1", "provider_quota", "usage limit"), { companyId: COMPANY });
@@ -329,12 +339,12 @@ describe("plugin worker", () => {
       const list = h.ctx.companies.list.bind(h.ctx.companies);
       let attempts = 0;
       Object.assign(h.ctx.companies, { list: async () => {
-        if (++attempts === 1) throw new Error("Missing or unknown invocation scope");
+        if (++attempts <= 2) throw new Error("Missing or unknown invocation scope");
         return list();
       } });
       try {
         await h.runJob("maintenance");
-        assert.equal(attempts, 2);
+        assert.equal(attempts, 3);
         assert.ok(calls.some((call) => call.url.endsWith("/configuration")));
       } finally {
         restore();

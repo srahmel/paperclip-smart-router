@@ -23,6 +23,7 @@ type RunPayload = {
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const MODEL = /^[A-Za-z0-9._:/-]{1,100}$/;
+const MAINTENANCE_SCOPE_RETRY_MS = [0, 500, 2_000, 5_000, 10_000, 15_000];
 
 /** Plugin state (PostgreSQL) as the router's document store. */
 function stateStore(ctx: PluginContext): DocumentStore {
@@ -468,15 +469,23 @@ const plugin = definePlugin({
       if (failed) throw failed.reason;
     };
 
+    let maintenanceError: string | null = null;
     ctx.jobs.register(JOB_MAINTENANCE, async () => {
-      try {
-        await maintain();
-      } catch (err) {
-        // An unscoped job can collide with an active company invocation.
-        // Give that invocation time to finish, then let the host check scope again.
-        if (!(err instanceof Error) || err.message !== "Missing or unknown invocation scope") throw err;
-        await delay(500);
-        await maintain();
+      for (const wait of MAINTENANCE_SCOPE_RETRY_MS) {
+        if (wait) await delay(wait);
+        try {
+          await maintain();
+          maintenanceError = null;
+          return;
+        } catch (err) {
+          // A scheduled check can overlap a company-scoped invocation on the host.
+          const scopeConflict = err instanceof Error && err.message === "Missing or unknown invocation scope";
+          if (scopeConflict && wait !== MAINTENANCE_SCOPE_RETRY_MS.at(-1)) continue;
+          maintenanceError = scopeConflict
+            ? "Paperclip rejected the scheduled check while another invocation was active."
+            : redactText(err instanceof Error ? err.message : "Paperclip rejected the check.", 200);
+          throw err;
+        }
       }
     });
 
@@ -485,7 +494,7 @@ const plugin = definePlugin({
     ctx.data.register("overview", async (params) => {
       const companyId = str(params, "companyId", UUID);
       const agents = (await ctx.agents.list({ companyId, limit: 500 })).map(toSnapshot).filter((a): a is AgentSnapshot => a !== null);
-      return service.overview(companyId, agents.filter((a) => a.status !== "terminated"));
+      return { ...(await service.overview(companyId, agents.filter((a) => a.status !== "terminated"))), maintenanceError };
     });
     ctx.data.register("events", async (params) => {
       const companyId = str(params, "companyId", UUID);

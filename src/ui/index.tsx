@@ -40,6 +40,7 @@ type AgentRow = {
   currentProviderId: string | null;
   currentBlocked: string | null;
   activeRuns: number;
+  fallbacks: Array<{ providerId: string; eligible: boolean; reasons: string[] }>;
   recommendation: { kind: "failover" | "restore"; providerId: string; model: string | null; reason: string } | null;
   hold: string | null;
   lastSwitch: { at: string; fromProviderId: string | null; toProviderId: string; toModel: string | null; kind: string; automatic: boolean } | null;
@@ -48,6 +49,7 @@ type AgentRow = {
 type Overview = {
   mode: "observe" | "assist" | "auto";
   autoSwitch: { ready: boolean; detail: string };
+  maintenanceError: string | null;
   generatedAt: string;
   providers: Provider[];
   agents: AgentRow[];
@@ -211,11 +213,12 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
           {data.autoSwitch.ready ? "" : ` Status: ${data.autoSwitch.detail}`}
         </p>
       )}
+      {data.maintenanceError && <p className="sr-error" role="status">Scheduled routing check failed. {data.maintenanceError}</p>}
       {error && <p className="sr-error" role="alert">{error}</p>}
       <div className="sr-table-wrap">
         <table>
           <thead>
-            <tr><th>Agent</th><th>Provider</th><th>State</th><th>Recommendation</th><th /></tr>
+            <tr><th>Agent</th><th>Provider</th><th>State</th><th>Other providers</th><th>Recommendation</th><th /></tr>
           </thead>
           <tbody>
             {data.agents.map((a) => (
@@ -225,6 +228,18 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
                 <td>
                   {a.activeRuns ? <span className="sr-pill sr-ok"><span className="sr-dot" />running</span> : a.currentBlocked ? <span className="sr-pill sr-bad"><span className="sr-dot" />{label(a.currentBlocked)}</span> : <span className="sr-muted">ready</span>}
                   {a.lastSwitch && <div className="sr-muted">last switch {fmt(a.lastSwitch.at)}{a.lastSwitch.automatic ? " (automatic)" : ""}</div>}
+                </td>
+                <td>
+                  {a.fallbacks.length ? (
+                    <details>
+                      <summary>{a.fallbacks.filter((option) => option.eligible).length} of {a.fallbacks.length} eligible</summary>
+                      <ul>
+                        {a.fallbacks.map((option) => <li key={option.providerId}>
+                          {providerName(option.providerId)} <span className="sr-muted">{option.reasons.map((reason) => label(reason)).join(", ") || "eligible"}</span>
+                        </li>)}
+                      </ul>
+                    </details>
+                  ) : <span className="sr-muted">None configured</span>}
                 </td>
                 <td>
                   {a.recommendation ? <>{a.recommendation.kind === "restore" ? "Restore" : "Switch to"} <strong>{target(a.recommendation.providerId, a.recommendation.model)}</strong><div className="sr-muted">{a.recommendation.reason}</div></> : <span className="sr-muted">—</span>}
