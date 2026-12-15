@@ -11,6 +11,9 @@
  *   never appears in errors, logs or events.
  */
 
+import { applyAdapterTransition, type AdapterSource } from "./core/adapter-transition.ts";
+import type { SwitchPlan } from "./core/switch-plan.ts";
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
@@ -88,15 +91,8 @@ export class HostApi {
     return [...revisions].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0].id;
   }
 
-  async patchAdapter(agentId: string, patch: { adapterType: string; adapterConfig: Json }, expectedConfigurationRevision?: string): Promise<void> {
-    const body: Json = { adapterType: patch.adapterType, adapterConfig: patch.adapterConfig };
-    if (expectedConfigurationRevision) body.expectedConfigurationRevision = expectedConfigurationRevision;
-    await this.request("PATCH", agentId, "", body);
-  }
-
-  async rollback(agentId: string, revisionId: string): Promise<void> {
-    if (!UUID.test(revisionId)) throw new HostApiError("invalid revision id", 0);
-    await this.request("POST", agentId, `/config-revisions/${revisionId}/rollback`, {});
+  async switchAdapter(source: AdapterSource, patch: SwitchPlan["patch"], restoreRevisionId: string | null): Promise<void> {
+    await applyAdapterTransition((method, suffix, body) => this.request(method, source.id, suffix, body), source, patch, restoreRevisionId);
   }
 
   /** Requests an idempotent retry of the exact failed run on the current configuration. */

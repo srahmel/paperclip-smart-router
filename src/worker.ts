@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { definePlugin, runWorker, type PluginContext, type PluginEvent } from "@paperclipai/plugin-sdk";
+import { AdapterVerificationError } from "./core/adapter-transition.ts";
 import { ConfigError, modelOf } from "./core/config.ts";
 import { LedgerError } from "./core/ledger.ts";
 import { redactText } from "./core/redact.ts";
@@ -155,11 +156,8 @@ const plugin = definePlugin({
         return false;
       }
       if (await reconcileRunningRuns(companyId, [fresh.id])) return false;
-      if (action.kind === "restore" && action.restoreRevisionId) {
-        await api.rollback(fresh.id, action.restoreRevisionId);
-      } else {
-        await api.patchAdapter(fresh.id, action.patch, await api.configurationRevision(fresh.id));
-      }
+      await api.switchAdapter({ ...fresh, model: modelOf(fresh) }, action.patch,
+        action.kind === "restore" ? action.restoreRevisionId : null);
       const applied = await api.latestRevisionId(fresh.id);
       const record = await service.recordSwitch({
         companyId,
@@ -289,6 +287,10 @@ const plugin = definePlugin({
             const detail = describeApiError(err, "Automatic switch failed");
             service.autoStatus = { ready: false, detail };
             ctx.logger.error("automatic switch failed", { agentId: action.agent.id, error: detail });
+            if (err instanceof AdapterVerificationError) {
+              if (action.interruptedRunId) await service.withholdInterruptedRetry(action.agent.id, action.interruptedRunId);
+              await service.recordAutoSkip(companyId, action.agent, err.message);
+            }
           }
         }
         if (switched) retries = await service.readyAuthRetries(companyId, await listAgents());
@@ -472,7 +474,8 @@ const plugin = definePlugin({
       const targetModel = typeof params.targetModel === "string" && MODEL.test(params.targetModel) ? params.targetModel : null;
       await reconcileRunningRuns(companyId, [agent.id]);
       const plan = await service.planSwitch({ agent, targetProviderId: target, targetModel, kind });
-      return { ...plan, restoreRevisionId: kind === "restore" ? await service.restoreRevision(agent.id) : null };
+      const source = { id: agent.id, companyId, adapterType: agent.adapterType, model: modelOf(agent) };
+      return { ...plan, source, restoreRevisionId: kind === "restore" ? await service.restoreRevision(agent.id) : null };
     });
     action("record-switch", async (params, { actor, companyId }) => {
       const userId = requireUser(actor);

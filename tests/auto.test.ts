@@ -235,15 +235,52 @@ describe("Paperclip API client", () => {
       seen = { url, headers: init.headers };
       return { ok: false, status: 403, text: async () => JSON.stringify({ error: "Board access required" }) };
     });
-    await assert.rejects(api.patchAdapter(agentId(1), { adapterType: "codex_local", adapterConfig: { model: "x" } }), (err: Error) => {
+    await assert.rejects(api.switchAdapter({ id: agentId(1), companyId: COMPANY, adapterType: "codex_local", model: "old" },
+      { adapterType: "codex_local", adapterConfig: { model: "x" } }, null), (err: Error) => {
       assert.ok(!err.message.includes(key));
       assert.match(err.message, /Board access required/);
       return true;
     });
     assert.equal(seen!.headers.Authorization, `Bearer ${key}`);
-    assert.equal(seen!.url, `http://127.0.0.1:3100/api/agents/${agentId(1)}`);
-    await assert.rejects(api.rollback(agentId(1), "x"), /invalid revision id/);
+    assert.equal(seen!.url, `http://127.0.0.1:3100/api/agents/${agentId(1)}/configuration`);
     await assert.rejects(api.latestRevisionId("not-a-uuid"), /invalid agent id/);
     await assert.rejects(api.retryFailedRun(agentId(1), "../../admin"), /invalid run id/);
+  });
+
+  it("keeps current grants during restore and leaves a historical grant revoked", async () => {
+    const source = { id: agentId(1), companyId: COMPANY, adapterType: "claude_local", model: "claude-sonnet-5-5" };
+    const current = { type: "secret_ref", secretId: REV_APPLIED, version: 2 };
+    const old = { type: "secret_ref", secretId: REV_HOME, version: "latest" };
+    const revision = "a".repeat(64);
+    let adapter = { adapterType: source.adapterType, adapterConfig: { model: source.model, "access.CURRENT": current } };
+    const calls: string[] = [];
+    const api = new HostApi("http://127.0.0.1:3100", async () => "test-key", async (url, init) => {
+      calls.push(init.method);
+      let data: unknown = { ...source, ...adapter, configurationRevision: revision };
+      if (url.endsWith(REV_HOME)) data = { afterConfig: { adapterConfig: { "access.REVOKED": old } } };
+      if (init.method === "PATCH") {
+        const { expectedConfigurationRevision, ...next } = JSON.parse(init.body!);
+        assert.equal(expectedConfigurationRevision, revision);
+        assert.deepEqual(next.adapterConfig, { model: "gpt-6.2-sol", "access.CURRENT": current });
+        adapter = next;
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+    });
+    await api.switchAdapter(source, { adapterType: "codex_local", adapterConfig: { model: "gpt-6.2-sol" } }, REV_HOME);
+    assert.deepEqual(calls, ["GET", "GET", "PATCH", "GET"]);
+  });
+
+  it("refuses an unreadable access reference before writing and keeps provider overlays restricted", async () => {
+    const source = { id: agentId(1), companyId: COMPANY, adapterType: "codex_local", model: "gpt-6.2-sol" };
+    const calls: string[] = [];
+    const api = new HostApi("http://127.0.0.1:3100", async () => "test-key", async (_url, init) => {
+      calls.push(init.method);
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ...source, configurationRevision: "a".repeat(64),
+        adapterConfig: { model: source.model, "access.DEMO": { type: "plain", value: "synthetic-password" } } }) };
+    });
+    const patch = { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5-5" } };
+    await assert.rejects(api.switchAdapter(source, patch, null), /usable API-only secret reference/);
+    await assert.rejects(api.switchAdapter(source, { ...patch, adapterConfig: { ...patch.adapterConfig, "access.CUSTOM": {} } }, null), /adapterConfig/);
+    assert.deepEqual(calls, ["GET"]);
   });
 });

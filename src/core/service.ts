@@ -561,7 +561,7 @@ export class RouterService {
     const { config, state, budget } = await this.load();
     if (config.mode !== "auto") return [];
     const now = this.now();
-    const out: Array<SwitchPlan & { kind: "failover" | "restore"; agent: AgentSnapshot; restoreRevisionId: string | null; expectedRevisionId: string | null; failedRunId: string | null; reason: string }> = [];
+    const out: Array<SwitchPlan & { kind: "failover" | "restore"; agent: AgentSnapshot; restoreRevisionId: string | null; expectedRevisionId: string | null; failedRunId: string | null; interruptedRunId: string | null; reason: string }> = [];
     for (const agent of agents) {
       if (agent.companyId !== companyId || agent.status === "terminated" || agent.status === "paused") continue;
       const a = state.agents[agent.id];
@@ -571,8 +571,9 @@ export class RouterService {
       try {
         const plan = this.buildPlan(config, state, agent, recommendation.providerId, recommendation.model);
         const last = a?.switches.at(-1) ?? null;
-        const failedRunId = a?.lastFailedRunId ?? null;
-        const authRetryPending = !!failedRunId && Object.values(a?.pendingAuthRetries ?? {}).some((retry) => retry.runId === failedRunId);
+        const interruptedRunId = recommendation.kind === "failover" && a?.lastProviderId === plan.fromProviderId
+          ? a.lastFailedRunId : null;
+        const authRetryPending = !!interruptedRunId && Object.values(a?.pendingAuthRetries ?? {}).some((retry) => retry.runId === interruptedRunId);
         out.push({
           ...plan,
           kind: recommendation.kind,
@@ -581,7 +582,8 @@ export class RouterService {
           restoreRevisionId: recommendation.kind === "restore" ? (a?.home?.revisionId ?? null) : null,
           // Exact rollback only when nobody changed the agent since the router's own switch.
           expectedRevisionId: recommendation.kind === "restore" ? (last?.appliedRevisionId ?? null) : null,
-          failedRunId: recommendation.kind === "failover" && !authRetryPending && a?.lastProviderId === plan.fromProviderId ? failedRunId : null,
+          interruptedRunId,
+          failedRunId: authRetryPending ? null : interruptedRunId,
         });
       } catch (err) {
         this.deps.log?.("warn", "automatic switch skipped", { agentId: agent.id, error: err instanceof Error ? err.message : String(err) });
@@ -634,6 +636,22 @@ export class RouterService {
         summary: `${agent.name ?? agent.id}: queued the interrupted task after an eligible AI connection became available`,
         detail: { issueId },
       });
+    });
+  }
+
+  async withholdInterruptedRetry(agentId: string, runId: string): Promise<void> {
+    await this.mutex.run(async () => {
+      const state = parseState(await this.deps.store.get(KEYS.state));
+      const agent = state.agents[agentId];
+      if (!agent) return;
+      if (agent.lastFailedRunId === runId) {
+        agent.lastFailedRunId = null;
+        agent.lastFailedIssueId = null;
+      }
+      for (const [issueId, retry] of Object.entries(agent.pendingAuthRetries)) {
+        if (retry.runId === runId) delete agent.pendingAuthRetries[issueId];
+      }
+      await this.deps.store.set(KEYS.state, state);
     });
   }
 

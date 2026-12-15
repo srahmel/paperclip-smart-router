@@ -1,6 +1,7 @@
 import { useHostContext, useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
 import { useEffect, useState, type ReactNode } from "react";
-import { listSecrets, pluginSettings, savePluginSettings, adapterList, adapterModels, loginSignal, testEnvironment, configurationRevision, latestRevisionId, patchAdapter, rollback, wake } from "./api.ts";
+import { listSecrets, pluginSettings, savePluginSettings, adapterList, adapterModels, loginSignal, testEnvironment, latestRevisionId, switchAdapter, wake } from "./api.ts";
+import type { AdapterSource } from "../core/adapter-transition.ts";
 import { isLocalCli, loginCheckReliable, parseAdapterList, parseLoginSignal, summarizeEnvironmentTest, type AdapterInfo, type CliTestSummary, type LoginSignal } from "../core/cli.ts";
 import { setField, setProviderField, toMinutes, toSeconds, toggleListItem } from "../core/form.ts";
 import { CAPABILITIES } from "../core/types.ts";
@@ -60,6 +61,7 @@ type Plan = {
   toModel: string;
   fromModel: string | null;
   patch: { adapterType: string; adapterConfig: Record<string, unknown> };
+  source: AdapterSource;
   warnings: string[];
   kind: "failover" | "restore";
   restoreRevisionId: string | null;
@@ -174,14 +176,8 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
         "Permissions, instructions, budgets and connector grants are not changed. Paperclip records this as an agent configuration revision.",
       ];
       if (!window.confirm(lines.join("\n"))) return;
-      let restoreRevisionId: string | null = null;
-      if (kind === "restore" && plan.restoreRevisionId) {
-        // Exact restore of the configuration that existed before the failover.
-        await rollback(agent.agentId, plan.restoreRevisionId);
-      } else {
-        restoreRevisionId = kind === "failover" ? await latestRevisionId(agent.agentId).catch(() => null) : null;
-        await patchAdapter(agent.agentId, plan.patch, await configurationRevision(agent.agentId));
-      }
+      const restoreRevisionId = kind === "failover" ? await latestRevisionId(agent.agentId).catch(() => null) : null;
+      await switchAdapter(plan.source, plan.patch, kind === "restore" ? plan.restoreRevisionId : null);
       const appliedRevisionId = await latestRevisionId(agent.agentId).catch(() => null);
       await recordSwitch({
         agentId: agent.agentId,

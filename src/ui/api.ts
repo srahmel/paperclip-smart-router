@@ -4,6 +4,9 @@
  * records every configuration change as an agent config revision.
  */
 
+import { applyAdapterTransition, type AdapterSource } from "../core/adapter-transition.ts";
+import type { SwitchPlan } from "../core/switch-plan.ts";
+
 type Json = Record<string, unknown>;
 
 export class HostApiError extends Error {
@@ -38,11 +41,6 @@ async function request<T>(method: "GET" | "POST" | "PATCH", path: string, body?:
 
 const agentPath = (agentId: string) => "/agents/" + encodeURIComponent(agentId);
 
-export async function configurationRevision(agentId: string): Promise<string | undefined> {
-  const cfg = await request<{ configurationRevision?: string }>("GET", agentPath(agentId) + "/configuration");
-  return typeof cfg.configurationRevision === "string" ? cfg.configurationRevision : undefined;
-}
-
 /** Latest stored config revision; its snapshot equals the current configuration. */
 export async function latestRevisionId(agentId: string): Promise<string | null> {
   const revisions = await request<Array<{ id: string; createdAt: string }>>("GET", agentPath(agentId) + "/config-revisions");
@@ -50,14 +48,8 @@ export async function latestRevisionId(agentId: string): Promise<string | null> 
   return [...revisions].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0].id;
 }
 
-export async function patchAdapter(agentId: string, patch: { adapterType: string; adapterConfig: Json }, expectedConfigurationRevision?: string) {
-  const body: Json = { adapterType: patch.adapterType, adapterConfig: patch.adapterConfig };
-  if (expectedConfigurationRevision) body.expectedConfigurationRevision = expectedConfigurationRevision;
-  return request<Json>("PATCH", agentPath(agentId), body);
-}
-
-export async function rollback(agentId: string, revisionId: string) {
-  return request<Json>("POST", agentPath(agentId) + "/config-revisions/" + encodeURIComponent(revisionId) + "/rollback", {});
+export async function switchAdapter(source: AdapterSource, patch: SwitchPlan["patch"], restoreRevisionId: string | null) {
+  await applyAdapterTransition((method, suffix, body) => request(method, agentPath(source.id) + suffix, body), source, patch, restoreRevisionId);
 }
 
 /** A manual wake bypasses Paperclip's per-agent wait for the old provider's reset. */

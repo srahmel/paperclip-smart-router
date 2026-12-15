@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.11 – 2026-12-15
+
+- Keep an agent's existing API-only secret bindings during automatic and confirmed provider switches. Verify the saved bindings before recording success or retrying the interrupted run.
+- Return agents with current or historical API-only bindings through the revision-checked provider update. The update carries the current grants and preserves explicit revocations.
+
 ## 0.7.10 – 2026-12-14
 
 - In automatic mode, keep task runs blocked by host CLI authentication eligible for an exact retry when a compatible connection becomes available. Recoveries can trigger the retry immediately, including when the existing provider accepts work again.

@@ -110,9 +110,10 @@ describe("plugin worker", () => {
   describe("automatic mode", () => {
     const RUN = "33333333-3333-4333-8333-333333333333";
     const REV_BEFORE = "44444444-4444-4444-8444-444444444444";
+    const CONFIG_REVISION = "a".repeat(64);
     const KEY = "pcp_board_test_only_value";
 
-    async function autoSetup(withKey = true) {
+    async function autoSetup(withKey = true, discardAccess = false) {
       const h = await setup();
       const config = await h.getData<Record<string, unknown>>("config", {});
       await h.performAction("save-config", { config: { ...config, mode: "auto" } }, USER);
@@ -124,11 +125,18 @@ describe("plugin worker", () => {
         const body = init.body ? JSON.parse(init.body) : null;
         calls.push({ method: init.method, url, auth: init.headers.Authorization, body });
         const json = (data: unknown) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
-        if (url.endsWith("/configuration")) return json({ configurationRevision: "cfg-1" });
+        const id = new URL(url).pathname.split("/")[3];
+        if (url.endsWith("/configuration")) {
+          return json({ ...await h.ctx.agents.get(id, COMPANY), configurationRevision: CONFIG_REVISION });
+        }
         if (url.endsWith("/config-revisions")) return json([{ id: REV_BEFORE, createdAt: "2026-12-10T09:00:00.000Z" }]);
         if (init.method === "PATCH") {
-          const current = await h.ctx.agents.get(new URL(url).pathname.split("/").at(-1)!, COMPANY);
-          if (current) h.seed({ agents: [{ ...current, adapterType: body.adapterType, adapterConfig: { ...current.adapterConfig, ...body.adapterConfig } }] });
+          const current = await h.ctx.agents.get(id, COMPANY);
+          if (current) {
+            const adapterConfig = { ...(current.adapterType === body.adapterType ? current.adapterConfig : {}), ...body.adapterConfig };
+            if (discardAccess) delete adapterConfig["access.BILLING"];
+            h.seed({ agents: [{ ...current, adapterType: body.adapterType, adapterConfig }] });
+          }
         }
         return json({});
       }) as never;
@@ -142,7 +150,7 @@ describe("plugin worker", () => {
         const patch = calls.find((c) => c.method === "PATCH");
         assert.ok(patch, "the agent configuration was changed");
         assert.match(patch.url, new RegExp(`^http://127\\.0\\.0\\.1:3100/api/agents/${agentId(1)}$`));
-        assert.deepEqual(patch.body, { adapterType: "codex_local", adapterConfig: { model: "gpt-5.6-sol" }, expectedConfigurationRevision: "cfg-1" });
+        assert.deepEqual(patch.body, { adapterType: "codex_local", adapterConfig: { model: "gpt-5.6-sol" }, expectedConfigurationRevision: CONFIG_REVISION });
         assert.ok(calls.every((c) => c.auth === `Bearer ${KEY}`));
         const wake = calls.find((c) => c.url.endsWith("/wakeup"));
         assert.deepEqual(wake?.body, { source: "on_demand", triggerDetail: "manual", reason: "retry_failed_run", failedRunId: RUN, idempotencyKey: `smart-router:${RUN}` });
@@ -156,8 +164,29 @@ describe("plugin worker", () => {
       }
     });
 
-    async function authRecoverySetup(withFallback = false) {
-      const { h, calls, restore } = await autoSetup();
+    for (const discardAccess of [false, true]) {
+      it(discardAccess ? "withholds the retry when Paperclip drops an API-only grant" : "preserves API-only grants before retrying on a different CLI", async () => {
+        const { h, calls, restore } = await autoSetup(true, discardAccess);
+        const ref = { type: "secret_ref", secretId: "55555555-5555-4555-8555-555555555555", version: 3 };
+        h.seed({ agents: [codexAgent(1, { status: "idle", adapterConfig: { model: "gpt-6.2-sol",
+          "access.BILLING": ref, env: { PROVIDER_AUTH: { type: "plain", value: "synthetic-credential" } } } })] as never });
+        try {
+          await h.emit("agent.run.failed", failed(RUN, "provider_quota", "You've hit your usage limit. Try again in 2 hours."), { companyId: COMPANY });
+          const write = calls.find((call) => call.method === "PATCH");
+          assert.deepEqual(write?.body, { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5-5", "access.BILLING": ref },
+            expectedConfigurationRevision: CONFIG_REVISION });
+          assert.ok(calls.slice(calls.indexOf(write!) + 1).some((call) => call.url.endsWith("/configuration")));
+          assert.equal(calls.some((call) => call.url.endsWith("/wakeup")), !discardAccess);
+          assert.equal(h.activity.some((entry) => entry.message.includes("switched automatically")), !discardAccess);
+          assert.ok(!JSON.stringify([h.activity, h.logs, h.dbExecutes]).includes(ref.secretId));
+        } finally {
+          restore();
+        }
+      });
+    }
+
+    async function authRecoverySetup(withFallback = false, discardAccess = false) {
+      const { h, calls, restore } = await autoSetup(true, discardAccess);
       const config = await h.getData<Record<string, unknown>>("config", {});
       await h.performAction("save-config", { config: { ...config, defaultChain: withFallback ? ["codex", "claude"] : ["codex"] } }, USER);
       if (!withFallback) h.seed({ agents: [codexAgent(2, { status: "idle" })] as never });
@@ -220,6 +249,22 @@ describe("plugin worker", () => {
         assert.deepEqual(writes.map((call) => call.method), ["PATCH", "POST"]);
         assert.equal((writes[0].body as { adapterType?: string }).adapterType, "claude_local");
         assert.equal((writes[1].body as { failedRunId?: string }).failedRunId, RUN);
+      } finally {
+        restore();
+      }
+    });
+
+    it("does not retry the same authentication failure in maintenance after an unverified switch", async () => {
+      const { h, calls, restore, fail } = await authRecoverySetup(true, true);
+      h.seed({ agents: [codexAgent(1, { status: "idle", adapterConfig: { model: "gpt-6.2-sol",
+        "access.BILLING": { type: "secret_ref", secretId: "55555555-5555-4555-8555-555555555555" } } })] as never });
+      try {
+        await fail();
+        await h.runJob("maintenance");
+        assert.ok(calls.some((call) => call.method === "PATCH"));
+        assert.ok(!calls.some((call) => call.url.endsWith("/wakeup")));
+        const events = await h.getData<Array<{ type: string; summary: string }>>("events", { companyId: COMPANY });
+        assert.ok(events.some((event) => event.type === "auto_switch_skipped" && event.summary.includes("original API-only secret bindings")));
       } finally {
         restore();
       }
