@@ -113,29 +113,36 @@ describe("plugin worker", () => {
     const CONFIG_REVISION = "a".repeat(64);
     const KEY = "pcp_board_test_only_value";
 
-    async function autoSetup(withKey = true, discardAccess = false) {
+    async function autoSetup(withKey = true, discardAccess: false | true | "first" = false) {
       const h = await setup();
       const config = await h.getData<Record<string, unknown>>("config", {});
       await h.performAction("save-config", { config: { ...config, mode: "auto" } }, USER);
       if (withKey) h.setConfig({ paperclipApiBase: "http://127.0.0.1:3100", paperclipApiKey: { type: "secret_ref", secretId: "55555555-5555-4555-8555-555555555555" } });
       Object.assign(h.ctx.secrets, { resolve: async () => KEY });
       const calls: Array<{ method: string; url: string; auth: string | undefined; body: unknown }> = [];
+      const revisionByAgent = new Map<string, string>();
       const original = globalThis.fetch;
       globalThis.fetch = (async (url: string, init: { method: string; headers: Record<string, string>; body?: string }) => {
         const body = init.body ? JSON.parse(init.body) : null;
         calls.push({ method: init.method, url, auth: init.headers.Authorization, body });
         const json = (data: unknown) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
         const id = new URL(url).pathname.split("/")[3];
-        if (url.endsWith("/configuration")) {
-          return json({ ...await h.ctx.agents.get(id, COMPANY), configurationRevision: CONFIG_REVISION });
-        }
+        const revision = revisionByAgent.get(id) ?? CONFIG_REVISION;
+        if (url.endsWith("/configuration")) return json({ ...await h.ctx.agents.get(id, COMPANY), configurationRevision: revision });
         if (url.endsWith("/config-revisions")) return json([{ id: REV_BEFORE, createdAt: "2026-12-10T09:00:00.000Z" }]);
+        if (url.endsWith(`/companies/${COMPANY}/issues`)) return json({ id: "88888888-8888-4888-8888-888888888888", identifier: "TEST-2" });
         if (init.method === "PATCH") {
           const current = await h.ctx.agents.get(id, COMPANY);
           if (current) {
-            const adapterConfig = { ...(current.adapterType === body.adapterType ? current.adapterConfig : {}), ...body.adapterConfig };
-            if (discardAccess) delete adapterConfig["access.BILLING"];
-            h.seed({ agents: [{ ...current, adapterType: body.adapterType, adapterConfig }] });
+            assert.equal(body.expectedConfigurationRevision, revision);
+            const adapterType = body.adapterType ?? current.adapterType;
+            const adapterConfig = { ...(current.adapterType === adapterType ? current.adapterConfig : {}), ...body.adapterConfig };
+            if (discardAccess === true || (discardAccess === "first" && !revisionByAgent.has(id))) delete adapterConfig["access.BILLING"];
+            const updated = { ...current, adapterType, adapterConfig };
+            const configurationRevision = (BigInt(`0x${revision}`) + 1n).toString(16);
+            revisionByAgent.set(id, configurationRevision);
+            h.seed({ agents: [updated] });
+            return json({ ...updated, configurationRevision });
           }
         }
         return json({});
@@ -164,11 +171,15 @@ describe("plugin worker", () => {
       }
     });
 
-    for (const discardAccess of [false, true]) {
-      it(discardAccess ? "withholds the retry when Paperclip drops an API-only grant" : "preserves API-only grants before retrying on a different CLI", async () => {
+    for (const [discardAccess, testName] of [
+      [false, "preserves API-only grants before retrying on a different CLI"],
+      ["first", "repairs a committed omission before continuing the interrupted task"],
+      [true, "escalates an unrecoverable omission without changing the original task"],
+    ] as const) {
+      it(testName, async () => {
         const { h, calls, restore } = await autoSetup(true, discardAccess);
         const ref = { type: "secret_ref", secretId: "55555555-5555-4555-8555-555555555555", version: 3 };
-        h.seed({ agents: [codexAgent(1, { status: "idle", adapterConfig: { model: "gpt-6.2-sol",
+        h.seed({ agents: [codexAgent(1, { status: "idle", reportsTo: agentId(2), adapterConfig: { model: "gpt-6.2-sol",
           "access.BILLING": ref, env: { PROVIDER_AUTH: { type: "plain", value: "synthetic-credential" } } } })] as never });
         try {
           await h.emit("agent.run.failed", failed(RUN, "provider_quota", "You've hit your usage limit. Try again in 2 hours."), { companyId: COMPANY });
@@ -176,8 +187,18 @@ describe("plugin worker", () => {
           assert.deepEqual(write?.body, { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5-5", "access.BILLING": ref },
             expectedConfigurationRevision: CONFIG_REVISION });
           assert.ok(calls.slice(calls.indexOf(write!) + 1).some((call) => call.url.endsWith("/configuration")));
-          assert.equal(calls.some((call) => call.url.endsWith("/wakeup")), !discardAccess);
-          assert.equal(h.activity.some((entry) => entry.message.includes("switched automatically")), !discardAccess);
+          const patches = calls.filter((call) => call.method === "PATCH");
+          if (discardAccess) assert.deepEqual(patches[1]?.body, { adapterConfig: { "access.BILLING": ref },
+            expectedConfigurationRevision: (BigInt(`0x${CONFIG_REVISION}`) + 1n).toString(16) });
+          assert.equal(calls.some((call) => call.url.endsWith("/wakeup")), discardAccess !== true);
+          assert.equal(h.activity.some((entry) => entry.message.includes("switched automatically")), discardAccess !== true);
+          const incident = calls.find((call) => call.url.endsWith(`/companies/${COMPANY}/issues`));
+          assert.equal(!!incident, discardAccess === true);
+          if (incident) {
+            assert.equal((incident.body as { assigneeAgentId?: string }).assigneeAgentId, agentId(2));
+            assert.equal((incident.body as { priority?: string }).priority, "high");
+          }
+          assert.equal((await h.ctx.issues.get(ISSUE, COMPANY))?.status, "in_progress");
           assert.ok(!JSON.stringify([h.activity, h.logs, h.dbExecutes]).includes(ref.secretId));
         } finally {
           restore();
@@ -208,7 +229,8 @@ describe("plugin worker", () => {
       const { h, calls, restore, fail, recover } = await authRecoverySetup();
       try {
         await fail();
-        assert.ok(!calls.some((call) => call.method === "POST" || call.method === "PATCH"));
+        assert.ok(!calls.some((call) => call.url.endsWith("/wakeup") || call.method === "PATCH"));
+        assert.equal(calls.filter((call) => call.url.endsWith(`/companies/${COMPANY}/issues`)).length, 1);
         assert.ok(h.activity.some((event) => /No eligible fallback.*retry the task/.test(event.message)));
         await recover();
         await h.runJob("maintenance");
@@ -220,6 +242,23 @@ describe("plugin worker", () => {
         assert.ok(!calls.some((call) => call.method === "PATCH"));
         const events = await h.getData<Array<{ type: string; runId: string }>>("events", { companyId: COMPANY });
         assert.ok(events.some((event) => event.type === "run_retry_queued" && event.runId === RUN));
+      } finally {
+        restore();
+      }
+    });
+
+    it("escalates an unavailable fallback and resumes the same quota-blocked run when its provider returns", async () => {
+      const { h, calls, restore } = await authRecoverySetup();
+      try {
+        await h.emit("agent.run.failed", failed(RUN, "provider_quota", "You've hit your usage limit. Try again in 2 hours."), { companyId: COMPANY });
+        assert.equal(calls.filter((call) => call.url.endsWith(`/companies/${COMPANY}/issues`)).length, 1);
+        assert.ok(!calls.some((call) => call.url.endsWith("/wakeup")));
+        await h.performAction("reset-provider", { providerId: "codex" }, USER);
+        await h.runJob("maintenance");
+        const wakes = calls.filter((call) => call.url.endsWith("/wakeup"));
+        assert.equal(wakes.length, 1);
+        assert.equal((wakes[0].body as { failedRunId?: string }).failedRunId, RUN);
+        assert.equal(calls.filter((call) => call.url.endsWith(`/companies/${COMPANY}/issues`)).length, 1);
       } finally {
         restore();
       }
@@ -243,9 +282,9 @@ describe("plugin worker", () => {
       try {
         await h.performAction("record-cli-login", { adapterType: "claude_local", source: "full_test", signal: "absent" }, USER);
         await fail();
-        assert.ok(!calls.some((call) => call.method === "POST" || call.method === "PATCH"));
+        assert.ok(!calls.some((call) => call.url.endsWith("/wakeup") || call.method === "PATCH"));
         await h.performAction("record-cli-login", { adapterType: "claude_local", source: "full_test", signal: "present" }, USER);
-        const writes = calls.filter((call) => call.method === "PATCH" || call.method === "POST");
+        const writes = calls.filter((call) => call.method === "PATCH" || call.url.endsWith("/wakeup"));
         assert.deepEqual(writes.map((call) => call.method), ["PATCH", "POST"]);
         assert.equal((writes[0].body as { adapterType?: string }).adapterType, "claude_local");
         assert.equal((writes[1].body as { failedRunId?: string }).failedRunId, RUN);
@@ -263,6 +302,7 @@ describe("plugin worker", () => {
         await h.runJob("maintenance");
         assert.ok(calls.some((call) => call.method === "PATCH"));
         assert.ok(!calls.some((call) => call.url.endsWith("/wakeup")));
+        assert.equal(calls.filter((call) => call.url.endsWith(`/companies/${COMPANY}/issues`)).length, 1);
         const events = await h.getData<Array<{ type: string; summary: string }>>("events", { companyId: COMPANY });
         assert.ok(events.some((event) => event.type === "auto_switch_skipped" && event.summary.includes("original API-only secret bindings")));
       } finally {

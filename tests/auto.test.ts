@@ -283,4 +283,52 @@ describe("Paperclip API client", () => {
     await assert.rejects(api.switchAdapter(source, { ...patch, adapterConfig: { ...patch.adapterConfig, "access.CUSTOM": {} } }, null), /adapterConfig/);
     assert.deepEqual(calls, ["GET"]);
   });
+
+  it("retries a revision conflict using the current grant and accepts a committed write with a lost response", async () => {
+    const source = { id: agentId(1), companyId: COMPANY, adapterType: "codex_local", model: "gpt-6.2-sol" };
+    const binding = { type: "secret_ref", secretId: REV_HOME, version: 1 };
+    const patch = { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5-5" } };
+    let adapter = { adapterType: source.adapterType, adapterConfig: { model: source.model, "access.DEMO": binding } };
+    let revision = "a".repeat(64);
+    let writes = 0;
+    const api = new HostApi("http://127.0.0.1:3100", async () => "test-key", async (_url, init) => {
+      if (init.method === "PATCH") {
+        const { expectedConfigurationRevision, ...next } = JSON.parse(init.body!);
+        assert.equal(expectedConfigurationRevision, revision);
+        if (++writes === 1) {
+          adapter.adapterConfig["access.DEMO"].version = 2;
+          revision = "b".repeat(64);
+          return { ok: false, status: 409, text: async () => "" };
+        }
+        assert.equal(next.adapterConfig["access.DEMO"].version, 2);
+        adapter = next;
+        revision = "c".repeat(64);
+        throw new TypeError("Connection lost after commit");
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ...source, ...adapter, configurationRevision: revision }) };
+    });
+    await api.switchAdapter(source, patch, null);
+    assert.equal(writes, 2);
+  });
+
+  it("never repairs a binding removed by a newer revision", async () => {
+    const source = { id: agentId(1), companyId: COMPANY, adapterType: "codex_local", model: "gpt-6.2-sol" };
+    const initial = { ...source, adapterConfig: { model: source.model, "access.DEMO": { type: "secret_ref", secretId: REV_HOME } }, configurationRevision: "a".repeat(64) };
+    const patch = { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5-5" } };
+    let committed = false;
+    let writes = 0;
+    const api = new HostApi("http://127.0.0.1:3100", async () => "test-key", async (_url, init) => {
+      let data: unknown = initial;
+      if (init.method === "PATCH") {
+        writes++;
+        committed = true;
+        data = { ...source, ...patch, configurationRevision: "b".repeat(64) };
+      } else if (committed) {
+        data = { ...source, ...patch, configurationRevision: "c".repeat(64) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+    });
+    await assert.rejects(api.switchAdapter(source, patch, null), /did not confirm the provider switch/);
+    assert.equal(writes, 1);
+  });
 });

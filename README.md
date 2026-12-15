@@ -21,7 +21,7 @@ No gateway and no extra service: agents keep running on the official Codex, Clau
 
 ## How automatic switching works
 
-Paperclip's plugin API cannot change an agent's adapter or model. Until it can, automatic mode uses a dedicated, expiring Paperclip board API key that the operator stores in Paperclip's own secret store with [`scripts/enable-auto-switch.mjs`](scripts/enable-auto-switch.mjs) (Linux, macOS and Windows; `scripts/enable-auto-switch.ps1` is a Windows wrapper). The worker resolves it for each switch and only calls Paperclip's agent configuration, revision, rollback and wakeup endpoints on `127.0.0.1`, with optimistic revision checks and full audit. **Without a key there is no automatic switching**: the router recommends the switch and waits for a click. A plugin capability that makes the key unnecessary is proposed upstream; see [ADR 001](docs/adr/001-routing-architecture.md) and [the proposal](docs/upstream-agents-adapter-capability.md).
+Paperclip's plugin API cannot change an agent's adapter or model. Until it can, automatic mode uses a dedicated, expiring Paperclip board API key that the operator stores in Paperclip's own secret store with [`scripts/enable-auto-switch.mjs`](scripts/enable-auto-switch.mjs) (Linux, macOS and Windows; `scripts/enable-auto-switch.ps1` is a Windows wrapper). The worker uses it on `127.0.0.1` for revision-checked agent switches, retries and internal routing incidents. **Without a key there is no automatic switching**: the router recommends the switch and waits for a click. See [ADR 001](docs/adr/001-routing-architecture.md) and [the upstream proposal](docs/upstream-agents-adapter-capability.md).
 
 ## Quick start
 

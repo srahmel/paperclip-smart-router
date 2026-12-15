@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.12 – 2026-12-15
+
+- Retry transient host errors and refresh a stale configuration before switching. Check the saved configuration when a write response is lost.
+- Repair a missing API-only binding in the exact revision the router wrote and resume the interrupted run after verification. A concurrent configuration edit takes precedence.
+- Escalate an interrupted run to an internal, high-priority Paperclip task when automatic recovery cannot continue. The follow-up leaves the original task assigned and open.
+- Retry the interrupted run when a provider becomes eligible again after a period with no available fallback.
+
 ## 0.7.11 – 2026-12-15
 
 - Keep an agent's existing API-only secret bindings during automatic and confirmed provider switches. Verify the saved bindings before recording success or retrying the interrupted run.

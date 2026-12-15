@@ -20,10 +20,11 @@ export function parseState(raw: unknown): RouterState {
   for (const [key, profile] of Object.entries(s.profiles ?? {})) profiles[key] = { ...profile, models: { ...(profile.models ?? {}) } };
   const agents: RouterState["agents"] = {};
   for (const [key, agent] of Object.entries(s.agents ?? {})) {
+    const { pendingAuthRetries, ...saved } = agent as typeof agent & { pendingAuthRetries?: typeof agent.pendingRecoveryRetries };
     agents[key] = {
-      ...agent,
+      ...saved,
       home: agent.home ?? null,
-      pendingAuthRetries: { ...agent.pendingAuthRetries },
+      pendingRecoveryRetries: { ...(agent.pendingRecoveryRetries ?? pendingAuthRetries) },
       switches: (agent.switches ?? []).map((sw) => ({
         ...sw,
         fromModel: sw.fromModel ?? null,

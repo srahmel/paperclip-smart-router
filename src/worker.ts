@@ -42,6 +42,7 @@ function toSnapshot(agent: unknown): AgentSnapshot | null {
     id: a.id,
     companyId: a.companyId,
     name: typeof a.name === "string" ? a.name : undefined,
+    reportsTo: typeof a.reportsTo === "string" ? a.reportsTo : null,
     adapterType: a.adapterType,
     adapterConfig: a.adapterConfig,
     hasManagedAiConnection: !!runtime?.aiConnection,
@@ -125,7 +126,7 @@ const plugin = definePlugin({
     // ------------------------------------------------------ automatic mode
 
     type AutoAction = Awaited<ReturnType<RouterService["autoActions"]>>[number];
-    type AuthRetry = Awaited<ReturnType<RouterService["readyAuthRetries"]>>[number];
+    type RecoveryRetry = Awaited<ReturnType<RouterService["readyRecoveryRetries"]>>[number];
 
     /** API client for one company, or the reason automatic switching is unavailable. */
     const hostApi = async (companyId: string): Promise<{ api: HostApi } | { error: string }> => {
@@ -151,14 +152,14 @@ const plugin = definePlugin({
       if (!fresh || fresh.adapterType !== action.agent.adapterType || modelOf(fresh) !== modelOf(action.agent)) return false;
 
       const before = await api.latestRevisionId(fresh.id);
-      if (action.kind === "restore" && action.expectedRevisionId && before !== action.expectedRevisionId) {
+      if (action.kind === "restore" && action.restoreRevisionId && (!action.expectedRevisionId || before !== action.expectedRevisionId)) {
         await service.abandonHome(companyId, fresh, "The agent's configuration was changed after the automatic switch, so it is not restored automatically.");
         return false;
       }
       if (await reconcileRunningRuns(companyId, [fresh.id])) return false;
       await api.switchAdapter({ ...fresh, model: modelOf(fresh) }, action.patch,
         action.kind === "restore" ? action.restoreRevisionId : null);
-      const applied = await api.latestRevisionId(fresh.id);
+      const applied = await api.latestRevisionId(fresh.id).catch(() => null);
       const record = await service.recordSwitch({
         companyId,
         agent: fresh,
@@ -179,18 +180,20 @@ const plugin = definePlugin({
         entityId: fresh.id,
         message: `Smart Router: ${action.kind === "restore" ? "returned" : "switched"} automatically from ${describeTarget(record.fromProviderId, record.fromModel)} to ${describeTarget(record.toProviderId, record.toModel)}. ${action.reason}`,
         metadata: { ...record },
-      });
+      }).catch(() => ctx.logger.warn("could not mirror the verified switch to agent activity", { agentId: fresh.id }));
       if (action.failedRunId) {
         try {
           await api.retryFailedRun(fresh.id, action.failedRunId);
         } catch (err) {
-          await service.recordAutoSkip(companyId, fresh, `The interrupted run could not be retried right away (${err instanceof Error ? redactText(err.message, 200) : "error"}).`);
+          const reason = describeApiError(err, "Paperclip could not queue the interrupted run");
+          await service.recordAutoSkip(companyId, fresh, reason);
+          await escalateRouting(api, fresh, action.interruptedIssueId, action.failedRunId, reason);
         }
       }
       return true;
     };
 
-    const retryAuthFailure = async (api: HostApi, companyId: string, retry: AuthRetry) => {
+    const retryInterruptedRun = async (api: HostApi, companyId: string, retry: RecoveryRetry) => {
       const { agent, issueId, runId } = retry;
       const [issue, [latest]] = await Promise.all([
         ctx.issues.get(issueId, companyId),
@@ -207,7 +210,7 @@ const plugin = definePlugin({
       if (!issue || issue.assigneeAgentId !== agent.id || issue.conversationAgentId ||
           issue.status === "done" || issue.status === "cancelled" ||
           latest?.id !== runId || latest.agentId !== agent.id || latest.status !== "failed" || latest.retryOfRunId) {
-        await service.finishAuthRetry(retry, false);
+        await service.finishRecoveryRetry(retry, false);
         return;
       }
       if (issue.status !== "todo" && issue.status !== "in_progress") return;
@@ -215,9 +218,9 @@ const plugin = definePlugin({
       const fresh = await getAgent(agent.id, companyId);
       if (!fresh || fresh.adapterType !== agent.adapterType || modelOf(fresh) !== modelOf(agent)) return;
       if (await reconcileRunningRuns(companyId, [agent.id])) return;
-      if ((await service.readyAuthRetries(companyId, [fresh])).some((ready) => ready.runId === runId) &&
+      if ((await service.readyRecoveryRetries(companyId, [fresh])).some((ready) => ready.runId === runId) &&
           await api.retryFailedRun(agent.id, runId)) {
-        await service.finishAuthRetry(retry, true);
+        await service.finishRecoveryRetry(retry, true);
       }
     };
 
@@ -229,6 +232,43 @@ const plugin = definePlugin({
         return `Paperclip rejected the API key${status ? ` (HTTP ${status})` : ""}. It must be a Paperclip board API key (created with scripts/enable-auto-switch.mjs), not an OpenAI, Anthropic or other provider key.`;
       }
       return `${prefix}: ${raw ? redactText(raw, 200) : "error"}`;
+    };
+
+    const escalateRouting = async (api: HostApi | null, agent: AgentSnapshot, issueId: string | null, runId: string | null, reason: string) => {
+      if (!issueId || !runId || !UUID.test(issueId) || !UUID.test(runId)) return;
+      const { companyId } = agent;
+      try {
+        const issue = await ctx.issues.get(issueId, companyId);
+        const labels = (issue as { kvLabels?: Record<string, string> } | null)?.kvLabels;
+        if (!issue || issue.assigneeAgentId !== agent.id || issue.conversationAgentId ||
+            ["done", "cancelled"].includes(issue.status) || labels?.["smart-router-incident"] === "true" ||
+            issue.title.startsWith("Smart Router needs help for ")) return;
+        const key = { scopeKind: "issue" as const, scopeId: issue.id, namespace: "smart-router", stateKey: "routing-incident" };
+        const receipt = await ctx.state.get(key) as { runId?: string; incident?: string } | null;
+        if (receipt?.runId === runId && (receipt.incident || !api)) return;
+        const manager = agent.reportsTo && agent.reportsTo !== agent.id ? await getAgent(agent.reportsTo, companyId) : null;
+        const agentName = redactText(agent.name ?? "the assigned agent", 100).replace(/[\r\n]/g, " ");
+        if (api) {
+          const incident = await api.openRoutingIncident({ companyId, agentId: agent.id, agentName, runId, issueId,
+            managerId: manager && !["terminated", "paused"].includes(manager.status ?? "") ? manager.id : null, reason }).catch((err) => {
+              ctx.logger.warn("could not create routing incident", { issueId, error: describeApiError(err, "Paperclip could not create the follow-up") });
+              return null;
+            });
+          if (incident) {
+            await ctx.state.set(key, { runId, incident });
+            await ctx.activity.log({ companyId, entityType: "issue", entityId: issue.id,
+              message: `Smart Router escalated the interrupted run in ${incident}. ${reason}` });
+            return;
+          }
+        }
+        if (receipt?.runId === runId) return;
+        // The plugin channel remains usable when the board credential fails.
+        await ctx.issues.createComment(issue.id, `Smart Router needs help for ${agentName}. ${reason} Check the agent's routing and existing access before retrying.`, companyId);
+        await ctx.state.set(key, { runId });
+        await ctx.activity.log({ companyId, entityType: "issue", entityId: issue.id, message: `Smart Router requires attention. ${reason}` });
+      } catch (err) {
+        ctx.logger.error("could not deliver routing escalation", { issueId, error: redactText(String(err), 200) });
+      }
     };
 
     const KEY_CHECK_INTERVAL_MS = 10 * 60_000;
@@ -265,7 +305,7 @@ const plugin = definePlugin({
         await reconcileRunningRuns(companyId, agents.map((agent) => agent.id));
         if ((await service.config()).mode !== "auto") return;
         const actions = await service.autoActions(companyId, agents);
-        let retries = await service.readyAuthRetries(companyId, agents);
+        let retries = await service.readyRecoveryRetries(companyId, agents);
         if (!actions.length && !retries.length) {
           await checkKey(companyId, agents);
           return;
@@ -274,6 +314,8 @@ const plugin = definePlugin({
         if ("error" in access) {
           service.autoStatus = { ready: false, detail: access.error };
           ctx.logger.warn("automatic routing unavailable", { reason: access.error, pending: actions.length + retries.length });
+          for (const action of actions) await escalateRouting(null, action.agent, action.interruptedIssueId, action.interruptedRunId, access.error);
+          for (const retry of retries) await escalateRouting(null, retry.agent, retry.issueId, retry.runId, access.error);
           return;
         }
         let switched = false;
@@ -291,14 +333,17 @@ const plugin = definePlugin({
               if (action.interruptedRunId) await service.withholdInterruptedRetry(action.agent.id, action.interruptedRunId);
               await service.recordAutoSkip(companyId, action.agent, err.message);
             }
+            await escalateRouting(access.api, action.agent, action.interruptedIssueId, action.interruptedRunId, detail);
           }
         }
-        if (switched) retries = await service.readyAuthRetries(companyId, await listAgents());
+        if (switched) retries = await service.readyRecoveryRetries(companyId, await listAgents());
         for (const retry of retries) {
           try {
-            await retryAuthFailure(access.api, companyId, retry);
+            await retryInterruptedRun(access.api, companyId, retry);
           } catch (err) {
-            ctx.logger.warn("automatic run retry failed", { runId: retry.runId, error: describeApiError(err, "Paperclip could not queue the interrupted run") });
+            const detail = describeApiError(err, "Paperclip could not queue the interrupted run");
+            ctx.logger.warn("automatic run retry failed", { runId: retry.runId, error: detail });
+            await escalateRouting(access.api, retry.agent, retry.issueId, retry.runId, detail);
           }
         }
       }).finally(() => {
@@ -384,7 +429,7 @@ const plugin = definePlugin({
           entityId: p.agentId,
           message: target
             ? `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. Next target: ${target}. ${auto ? "Switching automatically." : "Confirm the switch on the Smart Router page."}`
-            : `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. No eligible fallback. ${result.authRetryPending ? "The router will retry the task when an eligible connection returns." : "Waiting until a provider becomes available."}`,
+            : `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. No eligible fallback. ${result.recoveryRetryPending ? "The router will retry the task when an eligible connection returns." : "Waiting until a provider becomes available."}`,
           metadata: { runId: p.runId, kind: result.classification.kind, resetAt: result.classification.resetAt, recommended: target ?? null },
         });
       }
@@ -392,7 +437,14 @@ const plugin = definePlugin({
         if (!entry.issueId) continue;
         await pauseForReconciliation(entry.issueId, entry.companyId, entry.summary, entry.key);
       }
-      if (auto && result.classification.failoverEligible) await sweep(event.companyId);
+      if (auto && result.classification.failoverEligible) {
+        if (agent && !agent.hasManagedAiConnection && result.decision && !result.decision.selected && !result.reconcile.length) {
+          const access = await hostApi(event.companyId);
+          await escalateRouting("api" in access ? access.api : null, agent, p.issueId ?? null, p.runId,
+            "No eligible fallback is currently available. Smart Router will continue monitoring provider availability.");
+        }
+        await sweep(event.companyId);
+      }
     }));
 
     const pauseForReconciliation = async (issueId: string, companyId: string, summary: string, key: string) => {

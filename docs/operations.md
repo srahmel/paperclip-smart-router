@@ -41,7 +41,7 @@ The install runs `migrations/001_routing_events.sql` in the namespace `plugin_sm
 > [!IMPORTANT]
 > **The API key is required for automatic switching.** Paperclip's plugin interface has no permission to change an agent's CLI or model, so the router uses a dedicated board API key to make that change through Paperclip's own API. Without the key, `"mode": "auto"` does not switch anything: the Agents tab shows a red notice, the router only recommends the next target, and agents wait for the provider's reset unless a board user clicks **Switch**.
 >
-> The key carries the rights of the admin who creates it. It is stored only in Paperclip's secret store, expires (90 days by default) and is used only for agent configuration, rollback and wakeup calls on `127.0.0.1`. Once Paperclip adds the [proposed plugin capability](upstream-agents-adapter-capability.md), the key is no longer needed.
+> The key carries the rights of the admin who creates it. It is stored only in Paperclip's secret store, expires (90 days by default) and is used for agent configuration, rollback, wakeup and internal routing incident creation on `127.0.0.1`.
 
 1. Keep the Paperclip CLI signed in as an instance admin (see above).
 2. From the Paperclip checkout, run the setup script. It creates a dedicated board API key (expiring after 90 days by default), stores it as a Paperclip secret and binds it to the plugin. The key is never printed.
@@ -66,6 +66,8 @@ Key rotation: run the script again before the key expires; it binds the new secr
 ## Day-to-day use
 
 - **Auto mode**: nothing to do. Each automatic switch appears in the agent's Paperclip activity, in the Activity tab and as a new configuration revision. If an agent's configuration was edited after an automatic switch, the router does not restore it automatically; use **Restore** or edit the agent.
+- **Automatic recovery**: temporary API errors are retried. If Paperclip omits an API-only binding, the router repairs it only while its own saved revision is still current. The router resumes the interrupted run once the switch is verified.
+- **Routing needs help**: if a task cannot continue automatically, the router creates one high-priority follow-up per interrupted run for the agent's manager, when available. The original task keeps its status and assignment. If the board API cannot create the follow-up, the router posts the escalation on the original task through the plugin account.
 - **Recommendation shown (assist mode)**: open the Agents tab and read the reason and warnings, then click **Switch**. Optionally wake the agent so the interrupted task continues right away. The manual wake also skips Paperclip's per-agent wait for the old provider's reset.
 - **Provider back**: after the cooldown expires (checked every minute), idle agents get a **Restore** recommendation. When the current or historical configuration has API-only secret bindings, Restore applies the target model and provider with the agent's current grants. For other agents it rolls back to the configuration revision recorded before the failover.
 - **Host CLI login expired**: in auto mode, the router retries the interrupted task when an eligible connection returns. It checks for a newer attempt, changes in task assignment or status, and unresolved external actions before requesting the retry. If the CLI really needs a new login and no fallback is available, sign it in on the host and use **Full test** or **Mark fixed**.

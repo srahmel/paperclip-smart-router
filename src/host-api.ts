@@ -5,13 +5,13 @@
  * secret store (see docs/security.md). The client is deliberately narrow:
  *
  * - it only talks to a loopback address (no SSRF surface);
- * - it only reaches the agent configuration, revision, rollback and wakeup
- *   endpoints of one agent UUID at a time;
+ * - it only reaches the agent switch and retry endpoints and the company issue
+ *   endpoint used for internal routing incidents;
  * - the key is resolved by the caller for each operation, never cached, and
  *   never appears in errors, logs or events.
  */
 
-import { applyAdapterTransition, type AdapterSource } from "./core/adapter-transition.ts";
+import { applyAdapterTransition, retryTransient, type AdapterSource } from "./core/adapter-transition.ts";
 import type { SwitchPlan } from "./core/switch-plan.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -54,11 +54,10 @@ export class HostApi {
     this.fetchImpl = fetchImpl;
   }
 
-  private async request<T>(method: "GET" | "POST" | "PATCH", agentId: string, suffix: string, body?: Json): Promise<T> {
-    if (!UUID.test(agentId)) throw new HostApiError("invalid agent id", 0);
+  private async request<T>(method: "GET" | "POST" | "PATCH", path: string, body?: Json): Promise<T> {
     const token = await this.key();
     if (!token || /\s/.test(token)) throw new HostApiError("the configured Paperclip API key is empty or malformed", 0);
-    const response = await this.fetchImpl(`${this.base}/api/agents/${agentId}${suffix}`, {
+    const response = await this.fetchImpl(`${this.base}/api${path}`, {
       method,
       headers: { Authorization: `Bearer ${token}`, Accept: "application/json", ...(body ? { "Content-Type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
@@ -74,37 +73,63 @@ export class HostApi {
     }
     if (!response.ok) {
       const message = data && typeof data === "object" && typeof (data as Json).error === "string" ? String((data as Json).error).slice(0, 200) : `HTTP ${response.status}`;
-      throw new HostApiError(`Paperclip API ${method} ${suffix || "/"} failed: ${message}`, response.status);
+      throw new HostApiError(`Paperclip API ${method} failed: ${message}`, response.status);
     }
     return data as T;
   }
 
+  private agentPath(agentId: string): string {
+    if (!UUID.test(agentId)) throw new HostApiError("invalid agent id", 0);
+    return `/agents/${agentId}`;
+  }
+
   async configurationRevision(agentId: string): Promise<string | undefined> {
-    const cfg = await this.request<{ configurationRevision?: string }>("GET", agentId, "/configuration");
+    const cfg = await this.request<{ configurationRevision?: string }>("GET", `${this.agentPath(agentId)}/configuration`);
     return typeof cfg?.configurationRevision === "string" ? cfg.configurationRevision : undefined;
   }
 
   /** Latest stored config revision; its snapshot equals the current configuration. */
   async latestRevisionId(agentId: string): Promise<string | null> {
-    const revisions = await this.request<Array<{ id: string; createdAt: string }>>("GET", agentId, "/config-revisions");
+    const path = `${this.agentPath(agentId)}/config-revisions`;
+    const revisions = await retryTransient(() => this.request<Array<{ id: string; createdAt: string }>>("GET", path));
     if (!Array.isArray(revisions) || !revisions.length) return null;
     return [...revisions].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0].id;
   }
 
   async switchAdapter(source: AdapterSource, patch: SwitchPlan["patch"], restoreRevisionId: string | null): Promise<void> {
-    await applyAdapterTransition((method, suffix, body) => this.request(method, source.id, suffix, body), source, patch, restoreRevisionId);
+    const path = this.agentPath(source.id);
+    await applyAdapterTransition((method, suffix, body) => this.request(method, path + suffix, body), source, patch, restoreRevisionId);
   }
 
   /** Requests an idempotent retry of the exact failed run on the current configuration. */
   async retryFailedRun(agentId: string, failedRunId: string): Promise<boolean> {
     if (!UUID.test(failedRunId)) throw new HostApiError("invalid run id", 0);
-    const receipt = await this.request<{ status?: string }>("POST", agentId, "/wakeup", {
+    const path = `${this.agentPath(agentId)}/wakeup`;
+    const receipt = await retryTransient(() => this.request<{ status?: string }>("POST", path, {
       source: "on_demand",
       triggerDetail: "manual",
       reason: "retry_failed_run",
       failedRunId,
       idempotencyKey: `smart-router:${failedRunId}`,
-    });
+    }));
     return receipt?.status !== "skipped";
+  }
+
+  /** One internal follow-up for an interrupted run, assigned without modifying its original task. */
+  async openRoutingIncident(input: { companyId: string; agentId: string; agentName: string; runId: string; issueId: string; managerId: string | null; reason: string }): Promise<string> {
+    if (![input.companyId, input.agentId, input.runId, input.issueId].every((id) => UUID.test(id)) ||
+        (input.managerId !== null && !UUID.test(input.managerId))) throw new HostApiError("invalid routing incident scope", 0);
+    const response = await retryTransient(() => this.request<{ id?: string; identifier?: string } | null>("POST", `/companies/${input.companyId}/issues`, {
+      title: `Smart Router needs help for ${input.agentName}`.slice(0, 160),
+      description: `Automatic recovery could not continue the [interrupted task](/issues/${input.issueId}) for ${input.agentName}.\n\n${input.reason}\n\nCheck the agent's routing and existing access. Resume the interrupted task through Paperclip once it is ready.`,
+      priority: "high",
+      status: "todo",
+      assigneeAgentId: input.managerId,
+      kvLabels: { "smart-router-incident": "true" },
+      idempotencyKey: `smart-router:incident:${input.agentId}:${input.runId}`,
+      allowDuplicate: true,
+    }));
+    if (!response?.id || !UUID.test(response.id)) throw new HostApiError("Paperclip did not confirm the routing incident", 0);
+    return response.identifier ?? response.id;
   }
 }

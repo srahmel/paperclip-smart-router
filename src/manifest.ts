@@ -57,7 +57,7 @@ const manifest: PaperclipPluginManifestV1 = {
         format: "secret-ref",
         title: "Paperclip API key for automatic switching",
         description:
-          "A dedicated board API key stored as a Paperclip secret. Used only to change an agent's model or CLI, roll back to a recorded configuration and retry the interrupted run. Leave empty to keep switching manual.",
+          "A dedicated board API key stored as a Paperclip secret. Used for provider switches, interrupted run retries and internal routing incidents. Leave empty to keep switching manual.",
       },
     },
     additionalProperties: false,
