@@ -1,5 +1,6 @@
 import { definePlugin, runWorker, type PluginContext, type PluginHealthDiagnostics } from "@paperclipai/plugin-sdk";
 import { collectRuns, isScopeConflict, scoped, type RunResult } from "./run-feed.ts";
+import { getRecoveryRows, latestRecoveryRun, matchesRunAdapter, recoveryStatus } from "./recovery.ts";
 import { AdapterVerificationError } from "./core/adapter-transition.ts";
 import { ConfigError, modelOf } from "./core/config.ts";
 import { LedgerError } from "./core/ledger.ts";
@@ -169,35 +170,32 @@ const plugin = definePlugin({
       const fresh = await getAgent(agent.id, companyId);
       if (!fresh || fresh.adapterType !== agent.adapterType || modelOf(fresh) !== modelOf(agent)) return;
       if (await reconcileRunningRuns(companyId, [agent.id])) return;
-      const [issue, [latest]] = await Promise.all([
+      const [issue, latest] = await Promise.all([
         scoped(() => ctx.issues.get(issueId, companyId)),
-        scoped(() => ctx.db.query<{ id: string; agentId: string; status: string; retryOfRunId: string | null; contextIssueId: string | null }>(
-          `SELECT id, agent_id AS "agentId", status, retry_of_run_id AS "retryOfRunId",
-                  context_snapshot ->> 'issueId' AS "contextIssueId"
-             FROM public.heartbeat_runs
-            WHERE company_id = $1 AND COALESCE(issue_id::text, native_issue_id::text,
-              NULLIF(context_snapshot ->> 'issueId', ''), NULLIF(context_snapshot ->> 'taskId', '')) = $2
-            ORDER BY created_at DESC, id DESC LIMIT 1`,
-          [companyId, issueId],
-        )),
+        latestRecoveryRun(ctx, companyId, issueId),
       ]);
       // A newer attempt (including a scheduled native retry) owns the task.
       if (!issue || issue.assigneeAgentId !== agent.id || issue.conversationAgentId ||
           ["done", "cancelled"].includes(issue.status) || latest?.id !== runId || latest.agentId !== agent.id ||
-          latest.contextIssueId !== issueId || latest.status !== "failed" || latest.retryOfRunId) {
+          latest.contextIssueId !== issueId || latest.status !== "failed") {
         await service.finishRecoveryRetry(retry, false);
         return;
       }
       if (issue.status !== "todo" && issue.status !== "in_progress") return;
+      if (latest.hasLiveRun || latest.unsafeLineage ||
+          (latest.retryOfRunId && (!latest.boundedNativeRetry || latest.adapterType === fresh.adapterType))) return;
       if (!(await service.readyRecoveryRetries(companyId, [fresh])).some((ready) => ready.runId === runId)) return;
-      // Resolve and validate access before claiming a retry. A scope rejection here sent nothing.
-      await api.configurationRevision(agent.id);
+      // Check the host's current recovery hold without resolving it.
+      const execution = await api.issueExecution(issueId);
+      if (execution?.runId !== runId || execution.agentId !== agent.id ||
+          execution.recoveryAction || execution.execution?.phase !== "failed") return;
       if (await reconcileRunningRuns(companyId, [agent.id])) return;
       if (!await service.claimRetry(retry)) return;
-      if (!await api.retryFailedRun(agent.id, runId)) {
+      const successor = await api.retryFailedRun(agent.id, runId);
+      if (!successor) {
         throw new Error("Paperclip skipped this retry. Check the current task before resuming.");
       }
-      await service.finishRecoveryRetry(retry, true);
+      await service.finishRecoveryRetry(retry, successor);
     };
 
     /** Turns a Paperclip API failure into an operator-facing message; a rejected key gets a clear hint. */
@@ -332,11 +330,7 @@ const plugin = definePlugin({
     // use durable run rows instead, through the same classifier and routing service.
     const ingest = async (run: RunResult, snapshot: AgentSnapshot | undefined) => {
       const { companyId, agentId, runId, issueId } = run;
-      // Do not attribute a late result to a new model or a managed connection.
-      // Paperclip may defer an unstarted run using evidence from the previous adapter.
-      const agent = snapshot && !snapshot.hasManagedAiConnection &&
-          (run.model ? run.model === modelOf(snapshot) : run.errorCode !== "provider_limit_wait")
-        ? snapshot : null;
+      const agent = snapshot && matchesRunAdapter(run, snapshot) ? snapshot : null;
       if (run.status === "succeeded") return service.recordRunSucceeded(run, agent);
       const issue = issueId && UUID.test(issueId) && run.status !== "cancelled"
         ? await scoped(() => ctx.issues.get(issueId, companyId)) : null;
@@ -426,6 +420,23 @@ const plugin = definePlugin({
     ctx.data.register("events", async (params) => {
       const companyId = str(params, "companyId", UUID);
       return service.events({ companyId, limit: 100 });
+    });
+    ctx.data.register("recovery-status", async (params) => {
+      const companyId = str(params, "companyId", UUID);
+      const [rows, ledger, claims] = await Promise.all([
+        getRecoveryRows(ctx, companyId), service.ledgerEntries(companyId), service.recoveryClaims(companyId),
+      ]);
+      return (await Promise.all(rows.filter((row) => UUID.test(row.issueId)).map(async (row) => {
+        const [issue, agent] = await Promise.all([
+          scoped(() => ctx.issues.get(row.issueId, companyId)),
+          getAgent(row.agentId, companyId),
+        ]);
+        if (!issue || issue.conversationAgentId) return null;
+        const action = ledger.find((entry) => entry.issueId === issue.id &&
+          ["pending", "ambiguous", "succeeded", "resolved_done"].includes(entry.status));
+        return { ...recoveryStatus(row, issue.status, action?.status ?? null, claims.has(row.runId)),
+          issueId: issue.id, identifier: issue.identifier, agent: agent?.name ?? row.agentId };
+      }))).filter((row) => row !== null);
     });
     ctx.data.register("config", async () => service.config());
     ctx.data.register("ledger", async (params) => {

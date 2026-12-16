@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.18 – 2026-12-16
+
+- Match Claude model aliases against the adapter recorded by Paperclip. Detect the five-hour allowance after a switch.
+- Follow task recovery through its actual process start and output. Show the next action for a host wait, setup failure, review or unresolved retry.
+- Use Paperclip's exact retry for a terminal native retry on a different adapter when the task and execution gates allow it. Keep one attempt per verified chain and preserve existing host retries and recorded external actions.
+
 ## 0.7.17 – 2026-12-16
 
 - Report recovery only after checking remaining provider limits. Keep an unstarted Paperclip wait from blocking a different adapter and link it to the original run.

@@ -5,8 +5,8 @@
  * secret store (see docs/security.md). The client is deliberately narrow:
  *
  * - it only talks to a loopback address (no SSRF surface);
- * - it only reaches the agent switch and retry endpoints and the company issue
- *   endpoint used for internal routing incidents;
+ * - it reaches the agent switch and retry endpoints, the issue execution
+ *   projection and the company issue endpoint used for internal incidents;
  * - the key is resolved by the caller for each operation, never cached, and
  *   never appears in errors, logs or events.
  */
@@ -104,8 +104,14 @@ export class HostApi {
     }, source, patch, restoreRevisionId);
   }
 
+  async issueExecution(issueId: string) {
+    if (!UUID.test(issueId)) throw new HostApiError("invalid issue id", 0);
+    return this.request<{ runId: string; agentId: string; recoveryAction: unknown;
+      execution: { phase?: string } | null } | null>("GET", `/issues/${issueId}/execution`);
+  }
+
   /** Requests an idempotent retry of the exact failed run on the current configuration. */
-  async retryFailedRun(agentId: string, failedRunId: string): Promise<boolean> {
+  async retryFailedRun(agentId: string, failedRunId: string): Promise<string | null> {
     if (!UUID.test(failedRunId)) throw new HostApiError("invalid run id", 0);
     const path = `${this.agentPath(agentId)}/wakeup`;
     const receipt = await this.request<{ status?: string; id?: string; retryOfRunId?: string; agentId?: string }>("POST", path, {
@@ -115,11 +121,11 @@ export class HostApi {
       failedRunId,
       idempotencyKey: `smart-router:${failedRunId}`,
     });
-    if (receipt?.status === "skipped") return false;
+    if (receipt?.status === "skipped") return null;
     if (!receipt?.id || !UUID.test(receipt.id) || receipt.agentId !== agentId || receipt.retryOfRunId !== failedRunId) {
       throw new HostApiError("Paperclip did not confirm the exact successor run. Check the task before retrying.", 0);
     }
-    return true;
+    return receipt.id;
   }
 
   /** One internal follow-up for an interrupted run, assigned without modifying its original task. */

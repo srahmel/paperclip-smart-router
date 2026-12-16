@@ -23,6 +23,7 @@ const UNAVAILABLE_CODES = new Set(["gemini_network_unavailable", "provider_unava
 const TRANSIENT_CODE = /transient_upstream$|^provider_overloaded$|harness_crash$/;
 /** Paperclip itself deferred the run until a known reset: informational, not a fault. */
 const WAIT_CODES = new Set(["provider_limit_wait"]);
+const TASK_PREREQUISITES = new Set(["setup_failed", "issue_dependencies_blocked", "issue_approval_pending"]);
 
 /** Conservative wording fallbacks, used only when no structured code exists. */
 const QUOTA_TEXT = /usage limit|quota (?:has been )?(?:exceeded|exhausted)|out of (?:credits|usage)|limit reached for/i;
@@ -36,6 +37,7 @@ const AUTH_TEXT = /not logged in|please (?:log ?in|sign in)|authentication (?:fa
 /** Wording of a limit on the whole subscription (e.g. Codex "You've hit your usage limit"). */
 const ACCOUNT_TEXT = /\byour usage limit|purchase more credits|upgrade (?:to|your) (?:plan|pro|max)|weekly (?:usage )?limit|5[- ]hour limit/i;
 const CLAUDE_ACCOUNT_LIMIT_TITLE = /^you(?:['’]ve| have) hit your 5[- ]hour limit\b/i;
+const ACP_TERMINAL_LIMIT = /^ACP agent reported a terminal limit failure\.\r?\n(you(?:['’]ve| have) hit your 5[- ]hour limit[^\r\n]*)/i;
 
 const UNIT_SEC: Record<string, number> = { second: 1, minute: 60, hour: 3600, day: 86400 };
 
@@ -76,7 +78,7 @@ function result(kind: FailureKind, resetAt: string | null, evidence: string): Fa
 export function classifyRunFailure(input: RunFailureInput, now: Date = new Date()): FailureClassification {
   const terminalLimitTitle = input.terminalSessionFailure?.category === "limit"
     ? input.terminalSessionFailure.title ?? ""
-    : "";
+    : ACP_TERMINAL_LIMIT.exec(input.error?.trim() ?? "")?.[1] ?? "";
   const result_ = classifyCore(input, terminalLimitTitle);
   if (result_.kind !== "quota_exhausted" && result_.kind !== "rate_limited") return result_;
   const text = `${input.error ?? ""} ${input.providerFailure?.message ?? ""} ${terminalLimitTitle}`;
@@ -95,6 +97,7 @@ function classifyCore(input: RunFailureInput, terminalLimitTitle: string): Failu
 
   if (input.status === "cancelled" && !WAIT_CODES.has(code)) return result("task_failure", null, "run cancelled");
   if (WAIT_CODES.has(code)) return { ...result("provider_wait", resetAt, `errorCode=${code}`), providerFault: false };
+  if (TASK_PREREQUISITES.has(code)) return result("task_failure", null, `errorCode=${code}`);
 
   // 1. Typed provider failure recorded by Paperclip.
   if (category === "quota_exhausted") return result("quota_exhausted", resetAt, `providerFailure.category=${category}`);

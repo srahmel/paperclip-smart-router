@@ -2,6 +2,8 @@ import { loginCheckReliable } from "./cli.ts";
 
 /** Failover reasons come from describeBlock: only a limit with a provider reset time is "known". */
 const failoverResetKnown = (reason: string) => /(?:quota cooldown|limited) until /.test(reason) && !/reset unknown/.test(reason);
+const preventsUnattendedRetry = (entry: LedgerEntry) =>
+  ["pending", "ambiguous", "succeeded", "resolved_done"].includes(entry.status);
 import { commit as commitBudget, parseBudget, pruneBudget, release as releaseBudget, reserve, spend, type BudgetState } from "./budget.ts";
 import { classifyRunFailure, type RunFailureInput } from "./classify.ts";
 import { ConfigError, modelOf, parseConfig, providerForAgent } from "./config.ts";
@@ -692,7 +694,7 @@ export class RouterService {
     if (config.mode !== "auto") return [];
     const now = this.now();
     const unsafeIssues = new Set(Object.values(ledger.entries)
-      .filter((entry) => entry.companyId === companyId && (entry.status === "ambiguous" || entry.status === "pending"))
+      .filter((entry) => entry.companyId === companyId && preventsUnattendedRetry(entry))
       .map((entry) => entry.issueId));
     return agents.flatMap((agent) => {
       const pending = state.agents[agent.id];
@@ -711,6 +713,13 @@ export class RouterService {
     });
   }
 
+  async recoveryClaims(companyId: string) {
+    const state = parseState(await this.deps.store.get(KEYS.state));
+    return new Set(Object.values(state.agents).filter((a) => a.companyId === companyId)
+      .flatMap((a) => Object.values(a.pendingRecoveryRetries).filter((retry) => retry.attemptedAt)
+        .map((retry) => retry.runId)));
+  }
+
   /** Persist intent before sending. A lost HTTP response must not start another attempt. */
   async claimRetry({ agent, issueId, runId }: { agent: AgentSnapshot; issueId: string; runId: string }) {
     return this.mutex.run(async () => {
@@ -720,14 +729,14 @@ export class RouterService {
       if (config.mode !== "auto" || !retry || retry.runId !== runId || retry.attemptedAt ||
           owner.companyId !== agent.companyId || owner.activeRunIds.length ||
           Object.values(ledger.entries).some((entry) => entry.companyId === agent.companyId && entry.issueId === issueId &&
-            (entry.status === "ambiguous" || entry.status === "pending"))) return false;
+            preventsUnattendedRetry(entry))) return false;
       retry.attemptedAt = this.now().toISOString();
       await this.deps.store.set(KEYS.state, state);
       return true;
     });
   }
 
-  async finishRecoveryRetry(input: { agent: AgentSnapshot; issueId: string; runId: string; providerId: string }, queued: boolean) {
+  async finishRecoveryRetry(input: { agent: AgentSnapshot; issueId: string; runId: string; providerId: string }, successorRunId: string | false) {
     await this.mutex.run(async () => {
       const { agent, issueId, runId, providerId } = input;
       const state = parseState(await this.deps.store.get(KEYS.state));
@@ -739,14 +748,14 @@ export class RouterService {
         owner.lastFailedIssueId = null;
       }
       await this.deps.store.set(KEYS.state, state);
-      if (queued) await this.emit({
+      if (successorRunId) await this.emit({
         type: "run_retry_queued",
         companyId: agent.companyId,
         agentId: agent.id,
         providerId,
         runId,
         summary: `${agent.name ?? agent.id}: queued the interrupted task after an eligible AI connection became available`,
-        detail: { issueId },
+        detail: { issueId, successorRunId },
       });
     });
   }

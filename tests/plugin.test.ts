@@ -9,10 +9,28 @@ import { createTestHarness } from "@paperclipai/plugin-sdk/testing";
 import manifest from "../src/manifest.ts";
 import plugin from "../src/worker.ts";
 import { TERMINAL_RUNS, type RunResult } from "../src/run-feed.ts";
+import { recoveryStatus, type RecoveryRow } from "../src/recovery.ts";
 import { agentId, codexAgent, COMPANY } from "./helpers.ts";
 
 const ISSUE = "22222222-2222-4222-8222-222222222222";
 const USER = { actor: { type: "user" as const, userId: "user-1" }, companyId: COMPANY };
+
+it("reports workspace, scheduled, process and progress evidence separately", () => {
+  const row: RecoveryRow = { issueId: ISSUE, agentId: agentId(1), sourceRunId: "initial",
+    sourceAt: "2026-12-16T10:00:00Z", runId: "successor", status: "failed", errorCode: "setup_failed",
+    workspacePathFailure: true, providerWait: false, scheduledAt: null, processStartedAt: null, progressAt: null, nextStartAt: null };
+  assert.equal(recoveryStatus(row, "blocked", null).state, "Windows workspace path too long");
+  assert.equal(recoveryStatus(row, "blocked", null).secondsToStart, null);
+  const waiting = { ...row, status: "scheduled_retry", errorCode: null, workspacePathFailure: false, providerWait: true };
+  assert.equal(recoveryStatus(waiting, "in_progress", null).state, "Paperclip owns the scheduled retry");
+  const running = { ...waiting, status: "running", providerWait: false,
+    processStartedAt: "2026-12-16T10:00:13Z", nextStartAt: "2026-12-16T10:00:13Z" };
+  assert.equal(recoveryStatus(running, "in_progress", null).state, "Continuation process started");
+  const progressing = recoveryStatus({ ...running, progressAt: "2026-12-16T10:00:20Z" }, "in_progress", null);
+  assert.equal(progressing.state, "Continuation producing output");
+  assert.equal(progressing.secondsToStart, 13);
+  assert.equal(recoveryStatus({ ...waiting, status: "failed", providerWait: false }, "todo", null, true).state, "Retry receipt missing");
+});
 
 async function setup() {
   const h = createTestHarness({ manifest });
@@ -163,6 +181,10 @@ describe("plugin worker", () => {
         const json = (data: unknown) => ({ ok: true, status: 200, text: async () => JSON.stringify(data) });
         const id = new URL(url).pathname.split("/")[3];
         const revision = revisionByAgent.get(id) ?? CONFIG_REVISION;
+        if (url.endsWith("/execution")) {
+          const current = [...h.rows].reverse().find((row) => row.issueId === id);
+          return json({ runId: current?.runId, agentId: current?.agentId, recoveryAction: null, execution: { phase: "failed" } });
+        }
         if (url.endsWith("/configuration")) return json({ ...await h.ctx.agents.get(id, COMPANY), configurationRevision: revision });
         if (url.endsWith("/config-revisions")) return json([{ id: REV_BEFORE, createdAt: "2026-12-10T09:00:00.000Z" }]);
         if (url.endsWith("/wakeup")) return json({ id: "99999999-9999-4999-8999-999999999999", status: "queued", agentId: id, retryOfRunId: body.failedRunId });
@@ -318,7 +340,7 @@ describe("plugin worker", () => {
     });
 
     it("leaves a queued successor, blocked task, reassignment and private conversation alone", async () => {
-      for (const change of ["queued", "blocked", "reassigned", "conversation", "retry", "missing-context"]) {
+      for (const change of ["queued", "blocked", "reassigned", "conversation", "retry", "missing-context", "earlier-scheduled", "host-hold", "completed-action"]) {
         const { h, calls, restore, latest } = await authRecoverySetup(true);
         try {
           if (change === "queued") Object.assign(latest, { id: "native", status: "queued" });
@@ -327,11 +349,46 @@ describe("plugin worker", () => {
           if (change === "blocked") await h.ctx.issues.update(ISSUE, { status: "blocked" }, COMPANY);
           if (change === "reassigned") await h.ctx.issues.update(ISSUE, { assigneeAgentId: agentId(2) }, COMPANY);
           if (change === "conversation") h.seed({ issues: [{ ...await h.ctx.issues.get(ISSUE, COMPANY), conversationAgentId: agentId(1) }] as never });
+          if (change === "earlier-scheduled") Object.assign(latest, { hasLiveRun: true });
+          if (change === "host-hold") {
+            const fetch = globalThis.fetch;
+            globalThis.fetch = async (url, init) => String(url).endsWith("/execution")
+              ? new Response(JSON.stringify({ runId: RUN, agentId: agentId(1), recoveryAction: { cause: "workspace_repair" }, execution: { phase: "recovery_needed" } }))
+              : fetch(url, init);
+          }
+          if (change === "completed-action") {
+            const context = { agentId: agentId(1), runId: RUN, companyId: COMPANY };
+            await h.executeTool("action_ledger_begin", { issueId: ISSUE, key: "external", kind: "deployment", summary: "Test deployment" }, context);
+            await h.executeTool("action_ledger_complete", { issueId: ISSUE, key: "external", outcome: "succeeded", reference: "fixture" }, context);
+          }
           await h.collect(failed(RUN, "provider_quota", "Quota exceeded for this model"));
           await h.runJob("maintenance");
           assert.ok(!calls.some((c) => c.url.endsWith("/wakeup")), change);
         } finally { restore(); }
       }
+    });
+
+    it("detects the Claude alias and resumes a failed native retry once on a different adapter", async () => {
+      const { h, calls, restore, latest } = await authRecoverySetup(true);
+      try {
+        h.seed({ agents: [{ ...codexAgent(1, { status: "idle" }), adapterType: "claude_local",
+          adapterConfig: { model: "claude-sonnet-5-5" } }] as never });
+        Object.assign(latest, { retryOfRunId: REV_BEFORE, boundedNativeRetry: true, adapterType: "claude_local", unsafeLineage: false });
+        await h.collect({ ...failed(RUN, "acpx_turn_failed", "ACP agent reported a terminal limit failure.\nYou've hit your 5-hour limit"),
+          model: "sonnet", adapterType: "claude_local" });
+        await h.runJob("maintenance");
+        assert.equal((await h.ctx.agents.get(agentId(1), COMPANY))?.adapterType, "codex_local");
+        const wakes = calls.filter((c) => c.url.endsWith("/wakeup"));
+        assert.equal(wakes.length, 1);
+        assert.equal((wakes[0].body as { failedRunId: string }).failedRunId, RUN);
+        const events = await h.getData<Array<{ type: string; providerId: string; detail: { successorRunId?: string } }>>("events", { companyId: COMPANY });
+        assert.ok(events.some((e) => e.type === "provider_failure" && e.providerId === "claude"));
+        assert.ok(events.some((e) => e.type === "run_retry_queued" && e.detail.successorRunId));
+        const successor = "77777777-7777-4777-8777-777777777777";
+        Object.assign(latest, { id: successor, retryOfRunId: RUN, adapterType: "codex_local", unsafeLineage: true });
+        await h.collect(failed(successor, "provider_quota", "Quota exceeded for this model"));
+        assert.equal(calls.filter((c) => c.url.endsWith("/wakeup")).length, 1);
+      } finally { restore(); }
     });
 
     it("does not bypass reconciliation on an immediate failover", async () => {

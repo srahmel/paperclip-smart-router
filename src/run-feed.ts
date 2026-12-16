@@ -8,6 +8,8 @@ export type RunResult = RunFailureInput & {
   agentId: string;
   issueId: string | null;
   sourceRunId?: string | null;
+  adapterType?: string | null;
+  managedConnection?: boolean;
   startedAt: string | null;
   finishedAt: string;
   model: string | null;
@@ -20,6 +22,8 @@ export const TERMINAL_RUNS = `SELECT id AS "runId", company_id AS "companyId", a
        COALESCE(issue_id::text, native_issue_id::text, NULLIF(context_snapshot ->> 'issueId', ''),
                 NULLIF(context_snapshot ->> 'taskId', '')) AS "issueId",
        usage_json ->> 'model' AS model, result_json ->> 'errorFamily' AS "errorFamily",
+       runner_profile_json #>> '{adapterDispatch,adapterType}' AS "adapterType",
+       jsonb_typeof(context_snapshot -> 'aiConnection') IS NOT DISTINCT FROM 'object' AS "managedConnection",
        result_json #>> '{providerLimitWait,sourceRunId}' AS "sourceRunId",
        CASE WHEN error_code = 'provider_limit_wait' THEN
          CASE WHEN result_json #>> '{providerLimitWait,resetReported}' = 'true'

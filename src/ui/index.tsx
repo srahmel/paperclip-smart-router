@@ -1,4 +1,4 @@
-import { useHostContext, useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
+import { useHostContext, useHostLocation, useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
 import { useEffect, useState, type ReactNode } from "react";
 import { listSecrets, pluginSettings, savePluginSettings, adapterList, adapterModels, loginSignal, testEnvironment, latestRevisionId, switchAdapter } from "./api.ts";
 import type { AdapterSource } from "../core/adapter-transition.ts";
@@ -58,6 +58,12 @@ type Overview = {
   budget: { enabled: boolean; dailyLimitUsd: number; monthlyLimitUsd: number; spentTodayUsd: number; spentMonthUsd: number };
 };
 type RoutingEvent = { id: string; at: string; type: string; summary: string; providerId: string | null };
+type RecoveryStatus = {
+  issueId: string; identifier: string; agent: string; state: string; owner: string; nextStep: string;
+  adapterType: string | null; model: string | null;
+  sourceAt: string; processStartedAt: string | null; progressAt: string | null;
+  scheduledAt: string | null; secondsToStart: number | null; nextStartAt: string | null; nextProgressAt: string | null;
+};
 type LedgerEntry = { scopeKey: string; key: string; kind: string; summary: string; status: string; issueId: string | null; updatedAt: string; reference: string | null };
 type Plan = {
   toProviderId: string;
@@ -82,7 +88,10 @@ function Status({ provider }: { provider: Provider }) {
 }
 
 export function RouterWidget() {
-  const { companyId } = useHostContext();
+  const { companyId, companyPrefix } = useHostContext();
+  const { pathname } = useHostLocation();
+  // Dashboard widgets can receive a company ID without its prefix in the host context.
+  const prefix = companyPrefix ?? /^\/([a-z0-9_-]+)\/dashboard(?:\/|$)/i.exec(pathname)?.[1];
   const navigation = useHostNavigation();
   const { data, error, refresh } = usePluginData<Overview>("overview", companyId ? { companyId } : undefined);
   useEffect(() => {
@@ -104,14 +113,14 @@ export function RouterWidget() {
       ))}
       {data.maintenanceError ? <p className="sr-error" role="alert">Routing check failed. {data.maintenanceError}</p>
         : <div className="sr-muted">{pending ? `${pending} agent(s) have a routing recommendation.` : "No routing action needed."}</div>}
-      <a {...navigation.linkProps("/company/settings/instance/plugins/srahmel.smart-router")} className="sr-muted">Open Smart Router settings</a>
+      {prefix && <a {...navigation.linkProps(`/${prefix}/company/settings/instance/plugins/srahmel.smart-router`)} className="sr-muted">Open Smart Router settings</a>}
     </div>
   );
 }
 
 export function RouterPage() {
   const { companyId } = useHostContext();
-  const [tab, setTab] = useState<"providers" | "agents" | "activity" | "ledger" | "settings">("agents");
+  const [tab, setTab] = useState<"providers" | "agents" | "recovery" | "activity" | "ledger" | "settings">("agents");
   const params = companyId ? { companyId } : undefined;
   const overview = usePluginData<Overview>("overview", params);
   const events = usePluginData<RoutingEvent[]>("events", params);
@@ -130,6 +139,7 @@ export function RouterPage() {
   const tabs = [
     ["agents", "Agents"],
     ["providers", "Providers"],
+    ["recovery", "Recovery"],
     ["activity", "Activity"],
     ["ledger", "Action ledger"],
     ["settings", "Settings"],
@@ -155,6 +165,7 @@ export function RouterPage() {
       </div>
       {tab === "agents" && data && <Agents data={data} onChanged={refreshAll} />}
       {tab === "providers" && data && <Providers data={data} onChanged={refreshAll} />}
+      {tab === "recovery" && <Recovery companyId={companyId} />}
       {tab === "activity" && <Activity events={events.data ?? []} />}
       {tab === "ledger" && <Ledger entries={ledger.data ?? []} onChanged={refreshAll} />}
       {tab === "settings" && <Settings agents={data?.agents ?? []} onChanged={refreshAll} />}
@@ -311,7 +322,7 @@ function Providers({ data, onChanged }: { data: Overview; onChanged: () => void 
                     <strong>{p.displayName}</strong>
                     <div className="sr-muted">{p.adapterType}{info ? ` · ${info.modelsCount} models in Paperclip` : cli.adapters && !info && p.adapterType !== "http" ? " · not available in Paperclip" : ""}</div>
                   </td>
-                  <td><Status provider={p} /></td>
+                  <td><Status provider={p} />{p.lastSuccessAt && <div className="sr-muted">Last accepted run {fmt(p.lastSuccessAt)}</div>}</td>
                   <td>
                     {!loginApplies ? <span className="sr-muted">—</span>
                       : !signal ? "…"
@@ -360,6 +371,43 @@ function Activity({ events }: { events: RoutingEvent[] }) {
         <li key={e.id}><span className="sr-muted">{fmt(e.at)} · {label(e.type)}</span><div>{e.summary}</div></li>
       ))}
     </ul>
+  );
+}
+
+function Recovery({ companyId }: { companyId: string }) {
+  const navigation = useHostNavigation();
+  const { data, error, refresh } = usePluginData<RecoveryStatus[]>("recovery-status", { companyId });
+  useEffect(() => {
+    const timer = setInterval(() => refresh(), 60_000);
+    return () => clearInterval(timer);
+  }, [refresh]);
+  if (error) return <p role="alert" className="sr-error">Recovery status unavailable. {error.message}</p>;
+  if (!data) return <p>Loading recovery status…</p>;
+  if (!data.length) return <p>No recent tasks delayed by a provider limit.</p>;
+  return (
+    <div className="sr-table-wrap">
+      <table>
+        <thead><tr><th>Task</th><th>Recovery</th><th>Execution evidence</th><th>Owner and next step</th></tr></thead>
+        <tbody>
+          {data.map((r) => (
+            <tr key={r.issueId}>
+              <td><a {...navigation.linkProps(`/issues/${r.issueId}`)}>{r.identifier ?? r.issueId}</a><div className="sr-muted">{r.agent}</div></td>
+              <td>{r.state}<div className="sr-muted">Limit or wait {fmt(r.sourceAt)}</div></td>
+              <td>
+                {r.adapterType && <div>{r.adapterType}{r.model ? ` · ${r.model}` : ""}</div>}
+                {r.scheduledAt && !r.processStartedAt && <div>Scheduled {fmt(r.scheduledAt)}</div>}
+                {r.processStartedAt && <div>Process started {fmt(r.processStartedAt)}</div>}
+                {r.progressAt && <div>Last output or action {fmt(r.progressAt)}</div>}
+                {r.secondsToStart === null ? <div className="sr-muted">No successor process observed</div>
+                  : <div className="sr-muted">First process after the limit {fmt(r.nextStartAt)} ({r.secondsToStart} s)
+                    {r.nextProgressAt && <div>Output or action {fmt(r.nextProgressAt)}</div>}</div>}
+              </td>
+              <td><strong>{r.owner}</strong><div>{r.nextStep}</div></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
