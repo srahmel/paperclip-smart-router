@@ -227,10 +227,15 @@ const plugin = definePlugin({
         const key = { scopeKind: "issue" as const, scopeId: issue.id, namespace: "smart-router", stateKey: "routing-incident" };
         const receipt = await ctx.state.get(key) as { runId?: string; incident?: string } | null;
         if (receipt?.runId === runId && (receipt.incident || !api)) return;
+        // Native retries acquire new run IDs. Keep the existing help request
+        // until its closure is confirmed, even across a worker restart.
+        if (receipt?.incident && (!api || !await api.incidentClosed(companyId, receipt.incident))) return;
+        if (receipt?.runId && !api) return;
         const manager = agent.reportsTo && agent.reportsTo !== agent.id ? await getAgent(agent.reportsTo, companyId) : null;
         const agentName = redactText(agent.name ?? "the assigned agent", 100).replace(/[\r\n]/g, " ");
         if (api) {
           const incident = await api.openRoutingIncident({ companyId, agentId: agent.id, agentName, runId, issueId,
+            previousIncident: receipt?.incident,
             managerId: manager && !["terminated", "paused"].includes(manager.status ?? "") ? manager.id : null, reason }).catch((err) => {
               ctx.logger.warn("could not create routing incident", { issueId, error: describeApiError(err, "Paperclip could not create the follow-up") });
               return null;
@@ -242,7 +247,7 @@ const plugin = definePlugin({
             return;
           }
         }
-        if (receipt?.runId === runId) return;
+        if (receipt?.runId) return;
         // The plugin channel remains usable when the board credential fails.
         await ctx.issues.createComment(issue.id, `Smart Router needs help for ${agentName}. ${reason} Check the agent's routing and existing access before retrying.`, companyId);
         await ctx.state.set(key, { runId });

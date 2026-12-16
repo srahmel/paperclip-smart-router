@@ -139,8 +139,17 @@ export class HostApi {
     return receipt.id;
   }
 
-  /** One internal follow-up for an interrupted run, assigned without modifying its original task. */
-  async openRoutingIncident(input: { companyId: string; agentId: string; agentName: string; runId: string; issueId: string; managerId: string | null; reason: string }): Promise<string> {
+  /** Older receipts contain a human-readable issue identifier instead of a UUID. */
+  async incidentClosed(companyId: string, ref: string): Promise<boolean> {
+    if (!UUID.test(companyId) || !(UUID.test(ref) || /^[a-z][a-z0-9]{0,31}-[0-9]{1,12}$/i.test(ref))) return false;
+    const issue = await this.request<{ companyId?: string; identifier?: string; id?: string; status?: string }>(
+      "GET", `/issues/${ref}`);
+    return issue?.companyId === companyId && (issue.id === ref || issue.identifier === ref) &&
+      (issue.status === "done" || issue.status === "cancelled");
+  }
+
+  /** One follow-up per task until the preceding incident is confirmed closed. */
+  async openRoutingIncident(input: { companyId: string; agentId: string; agentName: string; runId: string; issueId: string; managerId: string | null; reason: string; previousIncident?: string }): Promise<string> {
     if (![input.companyId, input.agentId, input.runId, input.issueId].every((id) => UUID.test(id)) ||
         (input.managerId !== null && !UUID.test(input.managerId))) throw new HostApiError("invalid routing incident scope", 0);
     const response = await retryTransient(() => this.request<{ id?: string; identifier?: string } | null>("POST", `/companies/${input.companyId}/issues`, {
@@ -150,7 +159,7 @@ export class HostApi {
       status: "todo",
       assigneeAgentId: input.managerId,
       kvLabels: { "smart-router-incident": "true" },
-      idempotencyKey: `smart-router:incident:${input.agentId}:${input.runId}`,
+      idempotencyKey: `smart-router:incident:${input.issueId}:${input.previousIncident ?? "first"}`,
       allowDuplicate: true,
     }));
     if (!response?.id || !UUID.test(response.id)) throw new HostApiError("Paperclip did not confirm the routing incident", 0);
