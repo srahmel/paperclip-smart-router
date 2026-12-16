@@ -117,8 +117,8 @@ export function getRecoveryRows(ctx: PluginContext, companyId: string, watches?:
            l.runner_profile_json #>> '{adapterDispatch,adapterType}' AS "adapterType",
            l.usage_json ->> 'model' AS model,
            COALESCE(l.error_code = 'setup_failed' AND l.error ILIKE '%filename too long%', false) AS "workspacePathFailure",
-           COALESCE(l.error_code = 'provider_limit_wait' OR
-             l.scheduled_retry_reason = 'ai_connection_pool_wait', false) AS "providerWait",
+           COALESCE(l.process_started_at IS NULL AND (l.error_code = 'provider_limit_wait' OR
+             (l.status = 'scheduled_retry' AND l.scheduled_retry_reason = 'ai_connection_pool_wait')), false) AS "providerWait",
            l.scheduled_retry_at AS "scheduledAt", l.process_started_at AS "processStartedAt",
            l.last_output_at AS "progressAt",
            n.started AS "nextStartAt", n.id AS "nextRunId", n.progress AS "nextProgressAt"

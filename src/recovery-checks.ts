@@ -96,7 +96,8 @@ export class RecoveryChecks {
             if (now - check.since >= 5 * MINUTE) await warn("Retry could not be matched to the original task");
             continue;
           }
-          if (row.runId === id || row.providerWait || row.status === "scheduled_retry") {
+          // Paperclip keeps the original schedule on completed and failed retries.
+          if (row.runId === id || (row.providerWait && !row.processStartedAt) || row.status === "scheduled_retry") {
             if (row.scheduledAt) {
               if (now - Date.parse(row.scheduledAt) >= 15 * MINUTE) await warn("Scheduled retry overdue", false);
             } else if (now - check.since >= 15 * MINUTE) await warn("No successor process observed", false);

@@ -190,3 +190,14 @@ it("keeps a failed exact dispatch visible even when a new native attempt appears
   assert.deepEqual(h.notices, ["Continuation failed or never started"]);
   assert.equal((await h.state()).evidence, undefined);
 });
+
+it("ignores stale pool-wait metadata once the native retry has started", async () => {
+  for (const status of ["succeeded", "failed"]) {
+    const h = await fixture(false);
+    h.advance(60);
+    await h.inspect([{ ...success, status, providerWait: true, scheduledAt: iso(1) }], proof);
+    assert.equal((await h.state()).settled, true);
+    if (status === "succeeded") assert.deepEqual((await h.state()).evidence, proof);
+    else assert.deepEqual(h.notices, ["Continuation failed or never started"]);
+  }
+});
