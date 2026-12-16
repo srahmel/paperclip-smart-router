@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.16 – 2026-12-16
+
+- Keep checking API access while blocked tasks are pending. Verify access before recording a retry attempt.
+- Keep repeated model refusals from disabling other models on the same connection.
+
+## 0.7.15 – 2026-12-16
+
+- Check when a successful run started before clearing a newer limit. Overlapping work can finish after a failure without proving that new work is accepted.
+
+## 0.7.14 – 2026-12-16
+
+- Read terminal heartbeat runs in order during scheduled maintenance. Save company checkpoints and replay unconfirmed audit writes without counting a provider failure twice. Drop the event subscription permission.
+- Recognize the adapter's exhausted HTTP 429 retries. Respect model-specific cooldowns and reported provider resets. Keep task and agent capability checks through failover and recovery.
+- Use one guarded retry path. Check live work, task ownership, newer runs and the action ledger. Record the attempt before sending and require a matching successor. Manual switches leave retry selection to Paperclip.
+- Show failed and overdue checks on the router page and dashboard. Report degraded worker health and the time of the last successful check.
+
 ## 0.7.13 – 2026-12-15
 
 - Show which alternative providers are eligible for each agent and why enabled alternatives are excluded.

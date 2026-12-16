@@ -52,11 +52,6 @@ export async function switchAdapter(source: AdapterSource, patch: SwitchPlan["pa
   await applyAdapterTransition((method, suffix, body) => request(method, agentPath(source.id) + suffix, body), source, patch, restoreRevisionId);
 }
 
-/** A manual wake bypasses Paperclip's per-agent wait for the old provider's reset. */
-export async function wake(agentId: string, reason: string) {
-  return request<Json>("POST", agentPath(agentId) + "/wakeup", { source: "on_demand", triggerDetail: "manual", reason, forceFreshSession: true });
-}
-
 /** Models Paperclip reports for an adapter (what the CLI supports, not what a subscription allows). */
 export async function adapterModels(companyId: string, adapterType: string): Promise<unknown> {
   return request<unknown>("GET", "/companies/" + encodeURIComponent(companyId) + "/adapters/" + encodeURIComponent(adapterType) + "/models");

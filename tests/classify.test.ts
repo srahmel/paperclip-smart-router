@@ -5,6 +5,11 @@ import { classifyRunFailure, resetFromText } from "../src/core/classify.ts";
 
 const cases: Array<[Record<string, unknown>, string, boolean]> = [
   [{ status: "failed", errorCode: "provider_quota" }, "quota_exhausted", true],
+  [{ status: "failed", errorCode: "adapter_failed", error: "exceeded retry limit, last status: 429 Too Many Requests" }, "rate_limited", false],
+  [{ status: "failed", errorCode: "adapter_failed", error: "Command failed: 429 Too Many Requests" }, "task_failure", false],
+  [{ status: "failed", errorCode: "adapter_failed", error: "curl: exceeded retry limit, last status: 429 Too Many Requests" }, "task_failure", false],
+  [{ status: "failed", errorCode: "command_failed", error: "exceeded retry limit, last status: 429 Too Many Requests" }, "task_failure", false],
+  [{ status: "cancelled", errorCode: "adapter_failed", error: "exceeded retry limit, last status: 429 Too Many Requests" }, "task_failure", false],
   [{ status: "failed", errorCode: "native_provider_usage_limit" }, "quota_exhausted", true],
   [{ status: "failed", errorFamily: "provider_quota", errorCode: "" }, "quota_exhausted", true],
   [{ status: "failed", providerFailure: { category: "rate_limit", retryAt: "2026-12-10T11:00:00Z" } }, "rate_limited", false],

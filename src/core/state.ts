@@ -34,7 +34,8 @@ export function parseState(raw: unknown): RouterState {
       })),
     };
   }
-  return { schemaVersion: 1, profiles, providers: { ...(s.providers ?? {}) }, agents };
+  return { schemaVersion: 1, profiles, providers: { ...(s.providers ?? {}) }, agents,
+    feeds: s.feeds ?? {}, pendingAudit: s.pendingAudit ?? [] };
 }
 
 export function profileState(state: RouterState, profile: string): ProfileState {
@@ -135,8 +136,9 @@ export function applyFailure(
 
   p.lastFailure = { ...record, at: nowIso, kind: failure.kind };
   const windowStart = now.getTime() - f.circuitBreakerWindowSec * 1000;
-  // A model-scoped quota is not a provider outage and must not open the circuit.
-  const countsAsFault = !(scoped && failure.kind === "quota_exhausted");
+  // A single model's limits must not open the circuit for working models.
+  const countsAsFault = !(scoped && (failure.kind === "quota_exhausted" || failure.kind === "rate_limited")) &&
+    !(model && failure.kind === "model_unavailable");
   p.recentFaults = p.recentFaults.filter((t) => Date.parse(t) >= windowStart);
   if (countsAsFault) p.recentFaults = [...p.recentFaults, nowIso].slice(-20);
 
@@ -145,7 +147,11 @@ export function applyFailure(
     case "rate_limited": {
       const sec = failure.kind === "quota_exhausted" ? f.unknownResetCooldownSec : f.rateLimitCooldownSec;
       if (scoped) {
+        const recent = profile.models[scoped]?.recentRateLimits ?? [];
         limitModel(scoped, failure.kind === "quota_exhausted" ? "exhausted" : "rate_limited", failure.resetAt, sec);
+        if (failure.kind === "rate_limited") {
+          profile.models[scoped].recentRateLimits = [...recent.filter((at) => Date.parse(at) >= windowStart), nowIso].slice(-20);
+        }
         p.health = "degraded";
         break;
       }

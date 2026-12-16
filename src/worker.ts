@@ -1,5 +1,5 @@
-import { setTimeout as delay } from "node:timers/promises";
-import { definePlugin, runWorker, type PluginContext, type PluginEvent } from "@paperclipai/plugin-sdk";
+import { definePlugin, runWorker, type PluginContext, type PluginHealthDiagnostics } from "@paperclipai/plugin-sdk";
+import { collectRuns, isScopeConflict, scoped, type RunResult } from "./run-feed.ts";
 import { AdapterVerificationError } from "./core/adapter-transition.ts";
 import { ConfigError, modelOf } from "./core/config.ts";
 import { LedgerError } from "./core/ledger.ts";
@@ -11,26 +11,19 @@ import type { RoutingEvent } from "./core/types.ts";
 import { HostApi, HostApiError } from "./host-api.ts";
 import manifest, { JOB_MAINTENANCE, TOOL_BEGIN, TOOL_CHECK, TOOL_COMPLETE } from "./manifest.ts";
 
-type RunPayload = {
-  runId?: string;
-  agentId?: string;
-  status?: string;
-  error?: string | null;
-  errorCode?: string | null;
-  issueId?: string | null;
-};
+let health: () => PluginHealthDiagnostics = () => ({ status: "ok", message: "Starting Smart Router" });
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const MODEL = /^[A-Za-z0-9._:/-]{1,100}$/;
-const MAINTENANCE_SCOPE_RETRY_MS = [0, 500, 2_000, 5_000, 10_000, 15_000];
+class AgentBusy extends Error {}
 
 /** Plugin state (PostgreSQL) as the router's document store. */
 function stateStore(ctx: PluginContext): DocumentStore {
   const key = (stateKey: string) => ({ scopeKind: "instance" as const, namespace: "smart-router", stateKey });
   return {
-    get: (k) => ctx.state.get(key(k)),
-    set: (k, v) => ctx.state.set(key(k), v),
+    get: (k) => scoped(() => ctx.state.get(key(k))),
+    set: (k, v) => scoped(() => ctx.state.set(key(k), v)),
   };
 }
 
@@ -39,6 +32,7 @@ function toSnapshot(agent: unknown): AgentSnapshot | null {
   const a = agent as Record<string, unknown>;
   if (typeof a.id !== "string" || typeof a.companyId !== "string" || typeof a.adapterType !== "string") return null;
   const runtime = a.runtimeConfig as { aiConnection?: unknown } | null | undefined;
+  const adapter = a.adapterConfig as Record<string, unknown> | undefined;
   return {
     id: a.id,
     companyId: a.companyId,
@@ -47,6 +41,10 @@ function toSnapshot(agent: unknown): AgentSnapshot | null {
     adapterType: a.adapterType,
     adapterConfig: a.adapterConfig,
     hasManagedAiConnection: !!runtime?.aiConnection,
+    requires: [
+      ...(adapter?.managedMcpOnly === true ? ["managed_mcp" as const] : []),
+      ...(adapter?.search === true ? ["web_search" as const] : []),
+    ],
     status: typeof a.status === "string" ? a.status : undefined,
   };
 }
@@ -70,59 +68,35 @@ function publicError(err: unknown): Error {
 
 const plugin = definePlugin({
   async setup(ctx) {
+    const started = new Date();
+    const store = stateStore(ctx);
     const service = new RouterService({
-      store: stateStore(ctx),
+      store,
       onEvent: async (event: RoutingEvent) => {
-        await ctx.db.execute(
-          `INSERT INTO ${ctx.db.namespace}.routing_events (id, occurred_at, type, company_id, agent_id, provider_id, run_id, summary, detail) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+        await scoped(() => ctx.db.execute(
+          `INSERT INTO ${ctx.db.namespace}.routing_events (id, occurred_at, type, company_id, agent_id, provider_id, run_id, summary, detail) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb) ON CONFLICT (id) DO NOTHING`,
           [event.id, event.at, event.type, event.companyId, event.agentId, event.providerId, event.runId, event.summary, JSON.stringify(event.detail)],
-        );
+        ));
       },
       log: (level, message, meta) => ctx.logger[level](message, meta),
     });
 
     const getAgent = async (agentId: string, companyId: string) => {
       try {
-        return toSnapshot(await ctx.agents.get(agentId, companyId));
+        return toSnapshot(await scoped(() => ctx.agents.get(agentId, companyId)));
       } catch (err) {
+        if (isScopeConflict(err)) throw err;
         ctx.logger.warn("agent lookup failed", { agentId, error: redactText(String(err), 200) });
         return null;
       }
     };
 
     const reconcileRunningRuns = (companyId: string, agentIds: string[]) =>
-      service.reconcileRunningRuns(companyId, agentIds, () => ctx.db.query<{ agentId: string; runId: string }>(
+      service.reconcileRunningRuns(companyId, agentIds, () => scoped(() => ctx.db.query<{ agentId: string; runId: string }>(
         `SELECT agent_id AS "agentId", id AS "runId" FROM public.heartbeat_runs
           WHERE company_id = $1 AND agent_id = ANY(string_to_array($2, ',')::uuid[]) AND status = 'running'`,
         [companyId, agentIds.join(",")],
-      ));
-
-    /** Reads the provider facts Paperclip recorded on the run (reset times, typed failure). */
-    const runDetails = async (runId: string, companyId: string) => {
-      try {
-        const rows = await ctx.db.query<{
-          error_code: string | null;
-          error_family: string | null;
-          retry_not_before: string | null;
-          provider_failure: { category?: string; retryAt?: string; message?: string } | null;
-          terminal_failure_category: string | null;
-          terminal_failure_title: string | null;
-        }>(
-          `SELECT error_code, result_json ->> 'errorFamily' AS error_family,
-                  result_json ->> 'retryNotBefore' AS retry_not_before,
-                  result_json -> 'providerFailure' AS provider_failure,
-                  result_json #>> '{terminalSessionFailure,category}' AS terminal_failure_category,
-                  result_json #>> '{terminalSessionFailure,title}' AS terminal_failure_title
-             FROM public.heartbeat_runs WHERE id = $1 AND company_id = $2`,
-          [runId, companyId],
-        );
-        return rows[0] ?? null;
-      } catch (err) {
-        // Event payload alone is still enough to classify most failures.
-        ctx.logger.warn("run details unavailable", { runId, error: redactText(String(err), 200) });
-        return null;
-      }
-    };
+      )));
 
     // ------------------------------------------------------ automatic mode
 
@@ -132,15 +106,16 @@ const plugin = definePlugin({
     /** API client for one company, or the reason automatic switching is unavailable. */
     const hostApi = async (companyId: string): Promise<{ api: HostApi } | { error: string }> => {
       try {
-        const cfg = await ctx.config.get(companyId);
+        const cfg = await scoped(() => ctx.config.get(companyId));
         const ref = cfg.paperclipApiKey;
         if (!ref || typeof ref !== "object") return { error: "No Paperclip API key is configured in the plugin settings." };
         // The key is resolved once per operation and kept only in this closure.
         let key: Promise<string> | null = null;
         const api = new HostApi(String(cfg.paperclipApiBase ?? "http://127.0.0.1:3100"), () =>
-          (key ??= ctx.secrets.resolve(ref as Parameters<typeof ctx.secrets.resolve>[0], { companyId, configPath: "paperclipApiKey" })));
+          (key ??= scoped(() => ctx.secrets.resolve(ref as Parameters<typeof ctx.secrets.resolve>[0], { companyId, configPath: "paperclipApiKey" }))));
         return { api };
       } catch (err) {
+        if (isScopeConflict(err)) throw err;
         return { error: err instanceof HostApiError ? err.message : "The plugin settings could not be read." };
       }
     };
@@ -151,6 +126,8 @@ const plugin = definePlugin({
       const fresh = await getAgent(action.agent.id, companyId);
       // The agent changed since the plan was made (e.g. edited by a person): re-plan next time.
       if (!fresh || fresh.adapterType !== action.agent.adapterType || modelOf(fresh) !== modelOf(action.agent)) return false;
+      const [current] = await service.autoActions(companyId, [fresh]);
+      if (!current || current.kind !== action.kind || current.toProviderId !== action.toProviderId || current.toModel !== action.toModel) return false;
 
       const before = await api.latestRevisionId(fresh.id);
       if (action.kind === "restore" && action.restoreRevisionId && (!action.expectedRevisionId || before !== action.expectedRevisionId)) {
@@ -159,7 +136,9 @@ const plugin = definePlugin({
       }
       if (await reconcileRunningRuns(companyId, [fresh.id])) return false;
       await api.switchAdapter({ ...fresh, model: modelOf(fresh) }, action.patch,
-        action.kind === "restore" ? action.restoreRevisionId : null);
+        action.kind === "restore" ? action.restoreRevisionId : null, async () => {
+          if (await reconcileRunningRuns(companyId, [fresh.id])) throw new AgentBusy();
+        });
       const applied = await api.latestRevisionId(fresh.id).catch(() => null);
       const record = await service.recordSwitch({
         companyId,
@@ -182,47 +161,43 @@ const plugin = definePlugin({
         message: `Smart Router: ${action.kind === "restore" ? "returned" : "switched"} automatically from ${describeTarget(record.fromProviderId, record.fromModel)} to ${describeTarget(record.toProviderId, record.toModel)}. ${action.reason}`,
         metadata: { ...record },
       }).catch(() => ctx.logger.warn("could not mirror the verified switch to agent activity", { agentId: fresh.id }));
-      if (action.failedRunId) {
-        try {
-          await api.retryFailedRun(fresh.id, action.failedRunId);
-        } catch (err) {
-          const reason = describeApiError(err, "Paperclip could not queue the interrupted run");
-          await service.recordAutoSkip(companyId, fresh, reason);
-          await escalateRouting(api, fresh, action.interruptedIssueId, action.failedRunId, reason);
-        }
-      }
       return true;
     };
 
     const retryInterruptedRun = async (api: HostApi, companyId: string, retry: RecoveryRetry) => {
       const { agent, issueId, runId } = retry;
+      const fresh = await getAgent(agent.id, companyId);
+      if (!fresh || fresh.adapterType !== agent.adapterType || modelOf(fresh) !== modelOf(agent)) return;
+      if (await reconcileRunningRuns(companyId, [agent.id])) return;
       const [issue, [latest]] = await Promise.all([
-        ctx.issues.get(issueId, companyId),
-        ctx.db.query<{ id: string; agentId: string; status: string; retryOfRunId: string | null }>(
-          `SELECT id, agent_id AS "agentId", status, retry_of_run_id AS "retryOfRunId"
+        scoped(() => ctx.issues.get(issueId, companyId)),
+        scoped(() => ctx.db.query<{ id: string; agentId: string; status: string; retryOfRunId: string | null; contextIssueId: string | null }>(
+          `SELECT id, agent_id AS "agentId", status, retry_of_run_id AS "retryOfRunId",
+                  context_snapshot ->> 'issueId' AS "contextIssueId"
              FROM public.heartbeat_runs
             WHERE company_id = $1 AND COALESCE(issue_id::text, native_issue_id::text,
               NULLIF(context_snapshot ->> 'issueId', ''), NULLIF(context_snapshot ->> 'taskId', '')) = $2
             ORDER BY created_at DESC, id DESC LIMIT 1`,
           [companyId, issueId],
-        ),
+        )),
       ]);
-      // A newer run, reassignment, closed task or already retried run takes precedence.
+      // A newer attempt (including a scheduled native retry) owns the task.
       if (!issue || issue.assigneeAgentId !== agent.id || issue.conversationAgentId ||
-          issue.status === "done" || issue.status === "cancelled" ||
-          latest?.id !== runId || latest.agentId !== agent.id || latest.status !== "failed" || latest.retryOfRunId) {
+          ["done", "cancelled"].includes(issue.status) || latest?.id !== runId || latest.agentId !== agent.id ||
+          latest.contextIssueId !== issueId || latest.status !== "failed" || latest.retryOfRunId) {
         await service.finishRecoveryRetry(retry, false);
         return;
       }
       if (issue.status !== "todo" && issue.status !== "in_progress") return;
-
-      const fresh = await getAgent(agent.id, companyId);
-      if (!fresh || fresh.adapterType !== agent.adapterType || modelOf(fresh) !== modelOf(agent)) return;
+      if (!(await service.readyRecoveryRetries(companyId, [fresh])).some((ready) => ready.runId === runId)) return;
+      // Resolve and validate access before claiming a retry. A scope rejection here sent nothing.
+      await api.configurationRevision(agent.id);
       if (await reconcileRunningRuns(companyId, [agent.id])) return;
-      if ((await service.readyRecoveryRetries(companyId, [fresh])).some((ready) => ready.runId === runId) &&
-          await api.retryFailedRun(agent.id, runId)) {
-        await service.finishRecoveryRetry(retry, true);
+      if (!await service.claimRetry(retry)) return;
+      if (!await api.retryFailedRun(agent.id, runId)) {
+        throw new Error("Paperclip skipped this retry. Check the current task before resuming.");
       }
+      await service.finishRecoveryRetry(retry, true);
     };
 
     /** Turns a Paperclip API failure into an operator-facing message; a rejected key gets a clear hint. */
@@ -279,19 +254,13 @@ const plugin = definePlugin({
      * at most every ten minutes, so a missing or wrong key shows on the page
      * before the first limit is reached rather than when a switch fails.
      */
-    const checkKey = async (companyId: string, agents: AgentSnapshot[]) => {
-      const last = keyChecks.get(companyId) ?? 0;
-      if (Date.now() - last < KEY_CHECK_INTERVAL_MS || !agents.length) return;
-      keyChecks.set(companyId, Date.now());
-      const access = await hostApi(companyId);
-      if ("error" in access) {
-        service.autoStatus = { ready: false, detail: access.error };
-        return;
-      }
+    const checkKey = async (companyId: string, agent: AgentSnapshot, api: HostApi) => {
       try {
-        await access.api.configurationRevision(agents[0].id);
+        await api.configurationRevision(agent.id);
+        keyChecks.set(companyId, Date.now());
         service.autoStatus = { ready: true, detail: `API key works (checked ${new Date().toISOString().slice(11, 16)} UTC).` };
       } catch (err) {
+        if (isScopeConflict(err)) throw err;
         service.autoStatus = { ready: false, detail: describeApiError(err, "The API key could not be checked") };
       }
     };
@@ -300,17 +269,15 @@ const plugin = definePlugin({
     /** Applies switches and retries without overlapping sweeps for the same company. */
     const sweep = (companyId: string): Promise<void> => {
       const previous = sweeps.get(companyId) ?? Promise.resolve();
-      const listAgents = async () => (await ctx.agents.list({ companyId, limit: 500 })).map(toSnapshot).filter((a) => a !== null);
+      const listAgents = async () => (await scoped(() => ctx.agents.list({ companyId, limit: 500 }))).map(toSnapshot).filter((a) => a !== null);
       const next = previous.catch(() => {}).then(async () => {
         const agents = await listAgents();
         await reconcileRunningRuns(companyId, agents.map((agent) => agent.id));
         if ((await service.config()).mode !== "auto") return;
         const actions = await service.autoActions(companyId, agents);
         let retries = await service.readyRecoveryRetries(companyId, agents);
-        if (!actions.length && !retries.length) {
-          await checkKey(companyId, agents);
-          return;
-        }
+        const checkDue = agents.length > 0 && Date.now() - (keyChecks.get(companyId) ?? 0) >= KEY_CHECK_INTERVAL_MS;
+        if (!actions.length && !retries.length && !checkDue) return;
         const access = await hostApi(companyId);
         if ("error" in access) {
           service.autoStatus = { ready: false, detail: access.error };
@@ -319,6 +286,8 @@ const plugin = definePlugin({
           for (const retry of retries) await escalateRouting(null, retry.agent, retry.issueId, retry.runId, access.error);
           return;
         }
+        // A blocked task may remain pending indefinitely without using the API.
+        if (!actions.length && checkDue) await checkKey(companyId, agents[0], access.api);
         let switched = false;
         for (const action of actions) {
           try {
@@ -327,6 +296,8 @@ const plugin = definePlugin({
               service.autoStatus = { ready: true, detail: "Last automatic switch succeeded." };
             }
           } catch (err) {
+            if (err instanceof AgentBusy) continue;
+            if (isScopeConflict(err)) throw err;
             const detail = describeApiError(err, "Automatic switch failed");
             service.autoStatus = { ready: false, detail };
             ctx.logger.error("automatic switch failed", { agentId: action.agent.id, error: detail });
@@ -342,7 +313,10 @@ const plugin = definePlugin({
           try {
             await retryInterruptedRun(access.api, companyId, retry);
           } catch (err) {
+            if (isScopeConflict(err)) throw err;
             const detail = describeApiError(err, "Paperclip could not queue the interrupted run");
+            service.autoStatus = { ready: false, detail };
+            await service.recordAutoSkip(companyId, retry.agent, detail);
             ctx.logger.warn("automatic run retry failed", { runId: retry.runId, error: detail });
             await escalateRouting(access.api, retry.agent, retry.issueId, retry.runId, detail);
           }
@@ -354,99 +328,40 @@ const plugin = definePlugin({
       return next;
     };
 
-    /** Event handlers never throw: the router must not disturb Paperclip. */
-    const guarded = (name: string, fn: (event: PluginEvent<RunPayload>) => Promise<void>) => async (event: PluginEvent) => {
-      try {
-        await fn(event as PluginEvent<RunPayload>);
-      } catch (err) {
-        ctx.logger.error(`smart router ${name} handler failed`, { error: redactText(err instanceof Error ? err.message : String(err), 300) });
+    // Paperclip retains notification scopes long after handlers return. Scheduled reads
+    // use durable run rows instead, through the same classifier and routing service.
+    const ingest = async (run: RunResult, snapshot: AgentSnapshot | undefined) => {
+      const { companyId, agentId, runId, issueId } = run;
+      // Do not attribute a late result to a new model or a managed connection.
+      const agent = snapshot && !snapshot.hasManagedAiConnection && (!run.model || run.model === modelOf(snapshot))
+        ? snapshot : null;
+      if (run.status === "succeeded") return service.recordRunSucceeded(run, agent);
+      const issue = issueId && UUID.test(issueId) && run.status !== "cancelled"
+        ? await scoped(() => ctx.issues.get(issueId, companyId)) : null;
+      const result = await service.recordRunFailed(run, agent, issue ? { title: issue.title } : undefined);
+      for (const entry of result.reconcile) {
+        if (entry.issueId && entry.issueId === issue?.id && issue.assigneeAgentId === agentId &&
+            ["todo", "in_progress"].includes(issue.status) && !await reconcileRunningRuns(companyId, [agentId])) {
+          await pauseForReconciliation(entry.issueId, entry.companyId, entry.summary, entry.key);
+        }
+      }
+      if (!result.decision || !result.provider || !agent) return;
+      const auto = (await service.config()).mode === "auto";
+      const target = result.decision.selected ? describeTarget(result.decision.selected, result.decision.selectedModel) : null;
+      await ctx.activity.log({
+        companyId, entityType: "agent", entityId: agentId,
+        message: target
+          ? `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. Next target: ${target}. ${auto ? "Checking automatic switch." : "Confirm the switch on the Smart Router page."}`
+          : `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. No eligible fallback. ${result.recoveryRetryPending ? "The router will retry the task when an eligible connection returns." : "Waiting until a provider becomes available."}`,
+        metadata: { runId, kind: result.classification.kind, resetAt: result.classification.resetAt, recommended: target },
+      }).catch(() => ctx.logger.warn("could not mirror failure to agent activity", { runId }));
+      if (auto && !target && !result.reconcile.length && result.recoveryRetryPending && issue &&
+          ["todo", "in_progress"].includes(issue.status)) {
+        const access = await hostApi(companyId);
+        await escalateRouting("api" in access ? access.api : null, agent, issueId, runId,
+          "No eligible fallback is currently available. Smart Router will continue monitoring provider availability.");
       }
     };
-
-    ctx.events.on("agent.run.started", guarded("run.started", async (event) => {
-      const p = event.payload;
-      if (!p.runId || !p.agentId) return;
-      await service.recordRunStarted({ companyId: event.companyId, agentId: p.agentId, runId: p.runId }, await getAgent(p.agentId, event.companyId));
-    }));
-
-    ctx.events.on("agent.run.finished", guarded("run.finished", async (event) => {
-      const p = event.payload;
-      if (!p.runId || !p.agentId) return;
-      await service.recordRunSucceeded({ companyId: event.companyId, agentId: p.agentId, runId: p.runId }, await getAgent(p.agentId, event.companyId));
-      if ((await service.config()).mode === "auto") await sweep(event.companyId);
-    }));
-
-    ctx.events.on("agent.run.cancelled", guarded("run.cancelled", async (event) => {
-      const p = event.payload;
-      if (!p.runId || !p.agentId) return;
-      if (p.errorCode === "provider_limit_wait") {
-        // Paperclip deferred the run until a reported reset: mirror that reset.
-        const details = await runDetails(p.runId, event.companyId);
-        await service.recordRunFailed(
-          { companyId: event.companyId, agentId: p.agentId, runId: p.runId, issueId: p.issueId ?? null, status: "cancelled", errorCode: p.errorCode, error: p.error ?? null, retryNotBefore: details?.retry_not_before ?? null },
-          await getAgent(p.agentId, event.companyId),
-        );
-        return;
-      }
-      await service.recordRunEnded({ companyId: event.companyId, agentId: p.agentId, runId: p.runId });
-      if ((await service.config()).mode === "auto") await sweep(event.companyId);
-    }));
-
-    ctx.events.on("agent.run.failed", guarded("run.failed", async (event) => {
-      const p = event.payload;
-      if (!p.runId || !p.agentId) return;
-      const [agent, details] = await Promise.all([getAgent(p.agentId, event.companyId), runDetails(p.runId, event.companyId)]);
-      let task: { title?: string | null } | undefined;
-      if (p.issueId) {
-        const issue = await ctx.issues.get(p.issueId, event.companyId).catch(() => null);
-        task = issue ? { title: issue.title } : undefined;
-      }
-      const result = await service.recordRunFailed(
-        {
-          companyId: event.companyId,
-          agentId: p.agentId,
-          runId: p.runId,
-          issueId: p.issueId ?? null,
-          status: p.status ?? "failed",
-          errorCode: details?.error_code ?? p.errorCode ?? null,
-          error: p.error ?? null,
-          errorFamily: details?.error_family ?? null,
-          retryNotBefore: details?.retry_not_before ?? null,
-          providerFailure: details?.provider_failure ?? null,
-          terminalSessionFailure: {
-            category: details?.terminal_failure_category,
-            title: details?.terminal_failure_title,
-          },
-        },
-        agent,
-        task,
-      );
-      const auto = (await service.config()).mode === "auto";
-      if (result.classification.failoverEligible && result.provider) {
-        const target = result.decision?.selected ? describeTarget(result.decision.selected, result.decision.selectedModel) : null;
-        await ctx.activity.log({
-          companyId: event.companyId,
-          entityType: "agent",
-          entityId: p.agentId,
-          message: target
-            ? `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. Next target: ${target}. ${auto ? "Switching automatically." : "Confirm the switch on the Smart Router page."}`
-            : `Smart Router: ${result.provider.displayName} reported ${result.classification.kind.replace("_", " ")}. No eligible fallback. ${result.recoveryRetryPending ? "The router will retry the task when an eligible connection returns." : "Waiting until a provider becomes available."}`,
-          metadata: { runId: p.runId, kind: result.classification.kind, resetAt: result.classification.resetAt, recommended: target ?? null },
-        });
-      }
-      for (const entry of result.reconcile) {
-        if (!entry.issueId) continue;
-        await pauseForReconciliation(entry.issueId, entry.companyId, entry.summary, entry.key);
-      }
-      if (auto && result.classification.failoverEligible) {
-        if (agent && !agent.hasManagedAiConnection && result.decision && !result.decision.selected && !result.reconcile.length) {
-          const access = await hostApi(event.companyId);
-          await escalateRouting("api" in access ? access.api : null, agent, p.issueId ?? null, p.runId,
-            "No eligible fallback is currently available. Smart Router will continue monitoring provider availability.");
-        }
-        await sweep(event.companyId);
-      }
-    }));
 
     const pauseForReconciliation = async (issueId: string, companyId: string, summary: string, key: string) => {
       try {
@@ -461,31 +376,40 @@ const plugin = definePlugin({
       }
     };
 
-    const maintain = async () => {
-      await service.tick();
-      const companies = await ctx.companies.list();
-      const results = await Promise.allSettled(companies.map((company) => sweep(company.id)));
-      const failed = results.find((result) => result.status === "rejected");
-      if (failed) throw failed.reason;
+    type Monitor = { lastSuccess: string | null; error: string | null; processed: number };
+    let monitor = (await store.get("maintenance")) as Monitor | null;
+    const warning = () => monitor?.error ?? (Date.now() - Date.parse(monitor?.lastSuccess ?? started.toISOString()) > 180_000
+      ? "No successful routing check in the last three minutes. Check the Paperclip job scheduler." : null);
+    health = () => {
+      const error = warning();
+      return error ? { status: "degraded", message: error }
+        : { status: "ok", message: `Smart Router ${manifest.version}. Last check: ${monitor?.lastSuccess ?? "waiting for schedule"}` };
     };
 
-    let maintenanceError: string | null = null;
     ctx.jobs.register(JOB_MAINTENANCE, async () => {
-      for (const wait of MAINTENANCE_SCOPE_RETRY_MS) {
-        if (wait) await delay(wait);
-        try {
-          await maintain();
-          maintenanceError = null;
-          return;
-        } catch (err) {
-          // A scheduled check can overlap a company-scoped invocation on the host.
-          const scopeConflict = err instanceof Error && err.message === "Missing or unknown invocation scope";
-          if (scopeConflict && wait !== MAINTENANCE_SCOPE_RETRY_MS.at(-1)) continue;
-          maintenanceError = scopeConflict
-            ? "Paperclip rejected the scheduled check while another invocation was active."
-            : redactText(err instanceof Error ? err.message : "Paperclip rejected the check.", 200);
-          throw err;
+      try {
+        const companies = await scoped(() => ctx.companies.list());
+        let processed = 0;
+        for (const company of companies) {
+          const agents = (await scoped(() => ctx.agents.list({ companyId: company.id, limit: 500 }))).map(toSnapshot);
+          const byId = new Map(agents.filter((a): a is AgentSnapshot => a?.companyId === company.id).map((a) => [a.id, a]));
+          processed += await collectRuns(ctx, service, company.id, started.toISOString(),
+            (run) => ingest(run, byId.get(run.agentId)));
         }
+        await service.tick();
+        for (const company of companies) await sweep(company.id);
+        const completed = { lastSuccess: new Date().toISOString(), error: null, processed };
+        await store.set("maintenance", completed);
+        monitor = completed;
+      } catch (err) {
+        const error = isScopeConflict(err)
+          ? "Paperclip rejected maintenance: Missing or unknown invocation scope. Check activity and the next scheduled run."
+          : redactText(err instanceof Error ? err.message : "Paperclip rejected the check.", 200);
+        monitor = { lastSuccess: monitor?.lastSuccess ?? null, error, processed: 0 };
+        ctx.logger.error("scheduled routing check failed", { error });
+        // State itself may be unavailable. Health and overview must still show this error.
+        await store.set("maintenance", monitor).catch(() => {});
+        throw new Error(error);
       }
     });
 
@@ -494,7 +418,8 @@ const plugin = definePlugin({
     ctx.data.register("overview", async (params) => {
       const companyId = str(params, "companyId", UUID);
       const agents = (await ctx.agents.list({ companyId, limit: 500 })).map(toSnapshot).filter((a): a is AgentSnapshot => a !== null);
-      return { ...(await service.overview(companyId, agents.filter((a) => a.status !== "terminated"))), maintenanceError };
+      return { ...(await service.overview(companyId, agents.filter((a) => a.status !== "terminated"))),
+        maintenanceError: warning(), lastMaintenance: monitor?.lastSuccess ?? null, version: manifest.version };
     });
     ctx.data.register("events", async (params) => {
       const companyId = str(params, "companyId", UUID);
@@ -645,11 +570,11 @@ const plugin = definePlugin({
       return entries.map((e) => ({ key: e.key, kind: e.kind, summary: e.summary, status: e.status, reference: e.reference, updatedAt: e.updatedAt }));
     });
 
-    ctx.logger.info("smart router ready", { mode: (await service.config()).mode });
+    ctx.logger.info("smart router ready", { mode: (await service.config()).mode, version: manifest.version });
   },
 
   async onHealth() {
-    return { status: "ok", message: "Smart Router worker is running" };
+    return health();
   },
 });
 

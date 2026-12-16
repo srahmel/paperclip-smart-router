@@ -8,7 +8,7 @@ The router can see agent configuration, run errors (which may quote provider out
 
 | Requirement | Implementation |
 | --- | --- |
-| Least privilege | Manifest requests only `companies.read`, `agents.read`, `issues.read/update`, `issue.comments.create`, event, job, state, own-namespace database, activity, `secrets.read-ref`, agent-tool and three UI slots. There is no `http.outbound`, no agent management capability and no core table writes. Core reads are limited to `heartbeat_runs`. |
+| Least privilege | Manifest requests only `companies.read`, `agents.read`, `issues.read/update`, `issue.comments.create`, job, state, own-namespace database, activity, `secrets.read-ref`, agent-tool and UI slots. There is no `http.outbound`, agent management capability or core table write. Core reads are limited to `heartbeat_runs`. |
 | Provider credentials | Never read, copied, stored or passed. Providers keep their own supported login stores. Switch overlays cannot set `env`, commands, arguments or paths. |
 | Automatic-switching key | Optional. A dedicated, expiring board API key, created and stored by the operator with `scripts/enable-auto-switch.mjs` as a Paperclip-managed secret, bound through a `secret-ref` plugin setting. The worker resolves it through `ctx.secrets.resolve` and sends it only as a bearer header to a loopback address. It never appears in state, events, logs, activity, UI data or errors (tested). |
 | Secret redaction | `redactText`/`redactValue` remove bearer tokens, API-key shapes (OpenAI, Anthropic, Google, GitHub, Slack), JWTs, `key=value` secrets and URL credentials. Values under secret-like keys are replaced whole. This applies to every event, log line, stored failure and UI error. |
@@ -23,7 +23,7 @@ The router can see agent configuration, run errors (which may quote provider out
 | Filesystem | No filesystem access in worker or UI |
 | Cross-agent leakage | Ledger entries are scoped by company and issue. Agent tools verify that the issue belongs to the calling agent's company and is assigned to that agent. UI data is company-scoped by the host. |
 | Subprocess environment | Not applicable: no subprocesses. Provider CLIs keep their existing environment handling in Paperclip. |
-| Fault isolation | Event handlers catch and redact all errors. An invalid stored configuration degrades to observe mode. |
+| Fault isolation | A failed scheduled check reports a redacted error. An invalid stored configuration degrades to observe mode. Transport failures remain visible. |
 
 ## Provider compliance
 

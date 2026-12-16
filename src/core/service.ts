@@ -2,7 +2,7 @@ import { loginCheckReliable } from "./cli.ts";
 
 /** Failover reasons come from describeBlock: only a limit with a provider reset time is "known". */
 const failoverResetKnown = (reason: string) => /(?:quota cooldown|limited) until /.test(reason) && !/reset unknown/.test(reason);
-import { canAfford, commit as commitBudget, parseBudget, pruneBudget, release as releaseBudget, reserve, spend, type BudgetState } from "./budget.ts";
+import { commit as commitBudget, parseBudget, pruneBudget, release as releaseBudget, reserve, spend, type BudgetState } from "./budget.ts";
 import { classifyRunFailure, type RunFailureInput } from "./classify.ts";
 import { ConfigError, modelOf, parseConfig, providerForAgent } from "./config.ts";
 import {
@@ -20,7 +20,7 @@ import { decide, decideTarget, effectivePolicy, sameTarget, type RoutingDecision
 import { applyFailure, applySuccess, describeBlock, expireCooldowns, parseState, profileState, providerBlock, providerState, resetProvider, unavailability, type Unavailability } from "./state.ts";
 import { Mutex, type DocumentStore } from "./store.ts";
 import { buildSwitchPlan, PlanError, type SwitchPlan } from "./switch-plan.ts";
-import type { AgentRoutingState, FailureClassification, ProviderConfig, RouterConfig, RouterState, RoutingEvent, SwitchRecord, Target } from "./types.ts";
+import type { AgentRoutingState, Capability, FailureClassification, ProviderConfig, RouterConfig, RouterState, RoutingEvent, RunFeed, SwitchRecord, Target } from "./types.ts";
 
 export interface AgentSnapshot {
   id: string;
@@ -30,6 +30,7 @@ export interface AgentSnapshot {
   adapterType: string;
   adapterConfig?: unknown;
   hasManagedAiConnection?: boolean;
+  requires?: Capability[];
   status?: string;
 }
 
@@ -61,8 +62,10 @@ export class RouterService {
   // ---------------------------------------------------------------- storage
 
   async config(): Promise<RouterConfig> {
+    // Transport failures must fail the check. Only invalid stored data falls back to observe.
+    const raw = await this.deps.store.get(KEYS.config);
     try {
-      return parseConfig(await this.deps.store.get(KEYS.config));
+      return parseConfig(raw);
     } catch (err) {
       // A stored configuration that no longer validates must not stop
       // Paperclip; the router falls back to observe-only defaults.
@@ -83,21 +86,30 @@ export class RouterService {
     return { config, state, budget, ledger };
   }
 
-  private async emit(partial: Omit<RoutingEvent, "id" | "at">): Promise<RoutingEvent> {
-    const event: RoutingEvent = {
+  private event(partial: Omit<RoutingEvent, "id" | "at">): RoutingEvent {
+    return {
       id: this.newId(),
       at: this.now().toISOString(),
       ...partial,
       summary: redactText(partial.summary, 300),
       detail: redactValue(partial.detail) as Record<string, unknown>,
     };
+  }
+
+  private async publish(event: RoutingEvent) {
     const events = ((await this.deps.store.get(KEYS.events)) as RoutingEvent[] | null) ?? [];
-    events.push(event);
-    await this.deps.store.set(KEYS.events, events.slice(-MAX_EVENTS));
+    if (!events.some((e) => e.id === event.id)) {
+      await this.deps.store.set(KEYS.events, [...events, event].slice(-MAX_EVENTS));
+    }
+    await this.deps.onEvent?.(event);
+  }
+
+  private async emit(partial: Omit<RoutingEvent, "id" | "at">): Promise<RoutingEvent> {
+    const event = this.event(partial);
     try {
-      await this.deps.onEvent?.(event);
+      await this.publish(event);
     } catch (err) {
-      this.deps.log?.("warn", "routing event sink failed", { error: err instanceof Error ? err.message : String(err) });
+      this.deps.log?.("warn", "routing event sink failed", { error: redactText(err instanceof Error ? err.message : String(err), 200) });
     }
     return event;
   }
@@ -199,6 +211,45 @@ export class RouterService {
 
   // --------------------------------------------------------------- run events
 
+  /** Receipts share the provider state write so a lost response cannot count a fault twice. */
+  private acknowledge(state: RouterState, input: { companyId: string; runId: string; finishedAt?: string }) {
+    const feed = state.feeds?.[input.companyId];
+    if (feed && input.finishedAt) feed.seen[input.runId] = input.finishedAt;
+  }
+
+  private async flushAudit(state: RouterState) {
+    if (!state.pendingAudit?.length) return;
+    for (const event of state.pendingAudit) await this.publish(event);
+    state.pendingAudit = [];
+    await this.deps.store.set(KEYS.state, state);
+  }
+
+  async openFeed(companyId: string, initialSince: string): Promise<RunFeed> {
+    return this.mutex.run(async () => {
+      const state = parseState(await this.deps.store.get(KEYS.state));
+      await this.flushAudit(state);
+      const feeds = state.feeds ??= {};
+      if (!feeds[companyId]) {
+        feeds[companyId] = { since: initialSince, seen: {} };
+        await this.deps.store.set(KEYS.state, state);
+      }
+      return feeds[companyId];
+    });
+  }
+
+  async advanceFeed(companyId: string, through: Date) {
+    await this.mutex.run(async () => {
+      const state = parseState(await this.deps.store.get(KEYS.state));
+      const feed = state.feeds?.[companyId];
+      if (!feed) throw new Error("Missing run checkpoint");
+      // Re-read the overlap to catch transactions committed after the previous SELECT.
+      const since = Math.max(Date.parse(feed.since), through.getTime() - 120_000);
+      feed.since = new Date(since).toISOString();
+      feed.seen = Object.fromEntries(Object.entries(feed.seen).filter(([, at]) => Date.parse(at) >= since));
+      await this.deps.store.set(KEYS.state, state);
+    });
+  }
+
   private agentState(state: RouterState, agentId: string, companyId: string): AgentRoutingState {
     return (state.agents[agentId] ??= {
       agentId,
@@ -257,17 +308,26 @@ export class RouterService {
     });
   }
 
-  async recordRunSucceeded(input: { companyId: string; agentId: string; runId: string }, agent: AgentSnapshot | null): Promise<void> {
+  async recordRunSucceeded(input: { companyId: string; agentId: string; runId: string; startedAt?: string | null; finishedAt?: string }, agent: AgentSnapshot | null): Promise<void> {
     await this.mutex.run(async () => {
       const { config, state } = await this.load();
       const a = this.agentState(state, input.agentId, input.companyId);
       a.activeRunIds = a.activeRunIds.filter((id) => id !== input.runId);
+      this.acknowledge(state, input);
       const provider = agent ? providerForAgent(config, agent) : null;
+      const now = input.finishedAt ? new Date(input.finishedAt) : this.now();
+      const lastFailure = provider && state.providers[provider.id]?.lastFailure;
+      // An older run finishing late does not prove that the provider accepted new work.
+      const accepted = input.startedAt === undefined ? now.getTime() : Date.parse(input.startedAt ?? "");
+      if (!Number.isFinite(accepted) || (lastFailure && Date.parse(lastFailure.at) > accepted)) {
+        await this.deps.store.set(KEYS.state, state);
+        return;
+      }
       if (provider) {
         const before = providerState(state, provider.id).health;
         const profileBefore = profileState(state, provider.subscriptionProfile);
         const wasLimited = profileBefore.cooldownUntil !== null || profileBefore.auth === "expired";
-        applySuccess(state, provider, this.now(), agent ? modelOf(agent) : null);
+        applySuccess(state, provider, now, agent ? modelOf(agent) : null);
         a.lastProviderId = provider.id;
         if (before !== "healthy" || wasLimited) {
           await this.emit({
@@ -286,18 +346,22 @@ export class RouterService {
   }
 
   async recordRunFailed(
-    input: { companyId: string; agentId: string; runId: string; issueId: string | null } & RunFailureInput,
+    input: { companyId: string; agentId: string; runId: string; issueId: string | null; finishedAt?: string } & RunFailureInput,
     agent: AgentSnapshot | null,
     task?: TaskContext,
   ): Promise<{ classification: FailureClassification; provider: ProviderConfig | null; decision: RoutingDecision | null; reconcile: LedgerEntry[]; recoveryRetryPending: boolean }> {
     return this.mutex.run(async () => {
       const { config, state, budget, ledger } = await this.load();
-      const now = this.now();
+      const now = input.finishedAt ? new Date(input.finishedAt) : this.now();
       const classification = classifyRunFailure(input, now);
+      this.acknowledge(state, input);
       const a = this.agentState(state, input.agentId, input.companyId);
       a.activeRunIds = a.activeRunIds.filter((id) => id !== input.runId);
       const provider = agent ? providerForAgent(config, agent) : null;
-      if (provider) {
+      const lastSuccess = provider && state.providers[provider.id]?.lastSuccessAt;
+      const superseded = (!!lastSuccess && Date.parse(lastSuccess) > now.getTime()) ||
+        (!!input.finishedAt && this.now().getTime() - now.getTime() > 15 * 60_000);
+      if (provider && !superseded) {
         applyFailure(config, state, provider, classification, {
           errorCode: input.errorCode ?? null,
           message: redactText(input.error ?? "", 300),
@@ -306,7 +370,14 @@ export class RouterService {
         }, now, agent ? modelOf(agent) : null);
         a.lastProviderId = provider.id;
       }
-      if (classification.failoverEligible) {
+      const rateLimit = classification.kind === "rate_limited";
+      const circuitOpen = provider && state.providers[provider.id]?.circuitOpenUntil;
+      const model = agent && modelOf(agent);
+      const limited = provider && model ? state.profiles[provider.subscriptionProfile]?.models[model] : null;
+      const persistent = (limited?.recentRateLimits?.length ?? 0) >= config.failover.circuitBreakerFailures;
+      const actionable = (classification.failoverEligible || (rateLimit && (!!circuitOpen || persistent))) &&
+        provider && !superseded && !agent?.hasManagedAiConnection;
+      if (actionable) {
         a.lastFailedRunId = input.runId;
         a.lastFailedIssueId = input.issueId;
       }
@@ -315,19 +386,21 @@ export class RouterService {
       const reconcile = markRunInterrupted(ledger, input.runId, now);
 
       let decision: RoutingDecision | null = null;
-      if (provider && classification.failoverEligible) {
-        decision = decideTarget({ config, state, budget, agentId: input.agentId, now, task, current: { provider, model: agent ? modelOf(agent) : null } });
+      const requires = [...(task?.requires ?? []), ...(agent?.requires ?? [])];
+      const policy = effectivePolicy(config, input.agentId, { ...task, requires });
+      if (provider && actionable) {
+        decision = decideTarget({ config, state, budget, agentId: input.agentId, now, task: { ...task, requires }, current: { provider, model: agent ? modelOf(agent) : null } });
       }
-      const recoveryRetryPending = config.mode === "auto" && !agent?.hasManagedAiConnection && !!decision && !!input.issueId &&
-        (classification.kind === "auth_expired" || (!decision.selected && effectivePolicy(config, input.agentId, task).strategy !== "manual"));
-      if (recoveryRetryPending && input.issueId && decision) {
-        a.pendingRecoveryRetries[input.issueId] = { runId: input.runId, requires: decision.requires };
+      const recoveryRetryPending = config.mode === "auto" && input.status === "failed" && !!input.issueId &&
+        !!provider && !superseded && !agent?.hasManagedAiConnection && (rateLimit || !!decision) && policy.strategy !== "manual";
+      if (recoveryRetryPending && input.issueId) {
+        a.pendingRecoveryRetries[input.issueId] = { runId: input.runId, requires: policy.requires };
       }
-      await this.deps.store.set(KEYS.state, state);
-      await this.deps.store.set(KEYS.ledger, ledger);
+      if (reconcile.length) await this.deps.store.set(KEYS.ledger, ledger);
+      const audit = state.pendingAudit ??= [];
 
       if (classification.providerFault || classification.kind === "provider_wait") {
-        await this.emit({
+        audit.push(this.event({
           type: "provider_failure",
           companyId: input.companyId,
           agentId: input.agentId,
@@ -342,11 +415,13 @@ export class RouterService {
             resetKnown: classification.resetAt !== null,
             errorCode: input.errorCode ?? null,
             issueId: input.issueId,
+            finishedAt: input.finishedAt ?? null,
+            superseded,
           },
-        });
+        }));
       }
       if (decision) {
-        await this.emit({
+        audit.push(this.event({
           type: "decision",
           companyId: input.companyId,
           agentId: input.agentId,
@@ -356,8 +431,10 @@ export class RouterService {
             ? `Next target for ${agent?.name ?? input.agentId}: ${decision.selected}${decision.selectedModel ? ` / ${decision.selectedModel}` : ""}`
             : `No eligible fallback for ${agent?.name ?? input.agentId}`,
           detail: { ...decision, mode: config.mode },
-        });
+        }));
       }
+      await this.deps.store.set(KEYS.state, state);
+      await this.flushAudit(state);
       for (const entry of reconcile) {
         await this.emit({
           type: "ledger_reconcile",
@@ -476,12 +553,23 @@ export class RouterService {
     return a?.home ? { providerId: a.home.providerId, model: a.home.model } : null;
   }
 
+  private requirements(agent: AgentSnapshot, a?: AgentRoutingState): TaskContext {
+    return { requires: [...(agent.requires ?? []), ...Object.values(a?.pendingRecoveryRetries ?? {}).flatMap((r) => r.requires)] };
+  }
+
   private nextAction(config: RouterConfig, state: RouterState, budget: BudgetState, agent: AgentSnapshot, now: Date) {
     const current = this.current(config, agent);
     const a = state.agents[agent.id];
     const blocked = this.currentBlock(state, current, now);
     if (current && blocked) {
-      const decision = decideTarget({ config, state, budget, agentId: agent.id, now, current });
+      const profile = state.profiles[current.provider.subscriptionProfile];
+      const temporary = (blocked.reason === "model_cooldown" && profile?.models[blocked.model]?.status === "rate_limited" &&
+        (profile.models[blocked.model].recentRateLimits?.length ?? 0) < config.failover.circuitBreakerFailures) ||
+        (blocked.reason === "quota_cooldown" && profile?.quota === "rate_limited");
+      if (temporary && !state.providers[current.provider.id]?.circuitOpenUntil) {
+        return { current, blocked, decision: null, recommendation: null };
+      }
+      const decision = decideTarget({ config, state, budget, agentId: agent.id, now, current, task: this.requirements(agent, a) });
       const recommendation = decision.selected
         ? { kind: "failover" as const, providerId: decision.selected, model: decision.selectedModel, reason: `${current.provider.displayName}${current.model ? ` / ${current.model}` : ""}: ${describeBlock(blocked)}` }
         : null;
@@ -505,7 +593,7 @@ export class RouterService {
     const a = state.agents[agent.id];
     const { current, blocked, decision, recommendation } = this.nextAction(config, state, budget, agent, now);
     const enabled = new Set(config.providers.filter((provider) => provider.enabled).map((provider) => provider.id));
-    const fallbacks = decide({ config, state, budget, agentId: agent.id, now }).evaluated.filter((option) =>
+    const fallbacks = decide({ config, state, budget, agentId: agent.id, now, task: this.requirements(agent, a) }).evaluated.filter((option) =>
       option.providerId !== current?.provider.id && enabled.has(option.providerId));
     return {
       agentId: agent.id,
@@ -566,9 +654,10 @@ export class RouterService {
     const { config, state, budget } = await this.load();
     if (config.mode !== "auto") return [];
     const now = this.now();
-    const out: Array<SwitchPlan & { kind: "failover" | "restore"; agent: AgentSnapshot; restoreRevisionId: string | null; expectedRevisionId: string | null; failedRunId: string | null; interruptedRunId: string | null; interruptedIssueId: string | null; reason: string }> = [];
+    const out: Array<SwitchPlan & { kind: "failover" | "restore"; agent: AgentSnapshot; restoreRevisionId: string | null; expectedRevisionId: string | null; interruptedRunId: string | null; interruptedIssueId: string | null; reason: string }> = [];
     for (const agent of agents) {
-      if (agent.companyId !== companyId || agent.status === "terminated" || agent.status === "paused") continue;
+      if (agent.companyId !== companyId || agent.hasManagedAiConnection || ["terminated", "paused", "running", "pending_approval"].includes(agent.status ?? "") ||
+          effectivePolicy(config, agent.id).strategy === "manual") continue;
       const a = state.agents[agent.id];
       if (a?.activeRunIds.length) continue;
       const { recommendation } = this.nextAction(config, state, budget, agent, now);
@@ -576,9 +665,9 @@ export class RouterService {
       try {
         const plan = this.buildPlan(config, state, agent, recommendation.providerId, recommendation.model);
         const last = a?.switches.at(-1) ?? null;
-        const interruptedRunId = recommendation.kind === "failover" && a?.lastProviderId === plan.fromProviderId
+        const interruptedRunId = recommendation.kind === "failover" && a?.lastProviderId === plan.fromProviderId &&
+          a.lastFailedIssueId && a.pendingRecoveryRetries[a.lastFailedIssueId]?.runId === a.lastFailedRunId
           ? a.lastFailedRunId : null;
-        const recoveryRetryPending = !!interruptedRunId && Object.values(a?.pendingRecoveryRetries ?? {}).some((retry) => retry.runId === interruptedRunId);
         out.push({
           ...plan,
           kind: recommendation.kind,
@@ -589,7 +678,6 @@ export class RouterService {
           expectedRevisionId: recommendation.kind === "restore" ? (last?.appliedRevisionId ?? null) : null,
           interruptedRunId,
           interruptedIssueId: interruptedRunId ? a?.lastFailedIssueId ?? null : null,
-          failedRunId: recoveryRetryPending ? null : interruptedRunId,
         });
       } catch (err) {
         this.deps.log?.("warn", "automatic switch skipped", { agentId: agent.id, error: err instanceof Error ? err.message : String(err) });
@@ -599,7 +687,7 @@ export class RouterService {
   }
 
   async readyRecoveryRetries(companyId: string, agents: AgentSnapshot[]) {
-    const { config, state, budget, ledger } = await this.load();
+    const { config, state, ledger } = await this.load();
     if (config.mode !== "auto") return [];
     const now = this.now();
     const unsafeIssues = new Set(Object.values(ledger.entries)
@@ -608,16 +696,33 @@ export class RouterService {
     return agents.flatMap((agent) => {
       const pending = state.agents[agent.id];
       if (agent.companyId !== companyId || agent.hasManagedAiConnection || !pending || pending.activeRunIds.length ||
-          agent.status === "terminated" || agent.status === "paused") return [];
+          ["terminated", "paused", "running", "pending_approval"].includes(agent.status ?? "")) return [];
       const current = this.current(config, agent);
       if (!current || this.currentBlock(state, current, now)) return [];
       const { provider } = current;
-      if (provider.paid && canAfford(config.paidApi, budget, agent.id, provider.estimatedCostPerRunUsd ?? 0, now) !== true) return [];
+      if (!provider.enabled || provider.paid) return [];
       return Object.entries(pending.pendingRecoveryRetries).flatMap(([issueId, retry]) => {
-        const { requires } = effectivePolicy(config, agent.id, { requires: retry.requires });
-        if (unsafeIssues.has(issueId) || !requires.every((capability) => provider.capabilities.includes(capability))) return [];
+        if (retry.attemptedAt) return [];
+        const { requires, strategy } = effectivePolicy(config, agent.id, { requires: [...retry.requires, ...(agent.requires ?? [])] });
+        if (strategy === "manual" || unsafeIssues.has(issueId) || !requires.every((capability) => provider.capabilities.includes(capability))) return [];
         return [{ agent, issueId, runId: retry.runId, providerId: provider.id }];
       });
+    });
+  }
+
+  /** Persist intent before sending. A lost HTTP response must not start another attempt. */
+  async claimRetry({ agent, issueId, runId }: { agent: AgentSnapshot; issueId: string; runId: string }) {
+    return this.mutex.run(async () => {
+      const { state, ledger, config } = await this.load();
+      const owner = state.agents[agent.id];
+      const retry = owner?.pendingRecoveryRetries[issueId];
+      if (config.mode !== "auto" || !retry || retry.runId !== runId || retry.attemptedAt ||
+          owner.companyId !== agent.companyId || owner.activeRunIds.length ||
+          Object.values(ledger.entries).some((entry) => entry.companyId === agent.companyId && entry.issueId === issueId &&
+            (entry.status === "ambiguous" || entry.status === "pending"))) return false;
+      retry.attemptedAt = this.now().toISOString();
+      await this.deps.store.set(KEYS.state, state);
+      return true;
     });
   }
 
@@ -683,7 +788,11 @@ export class RouterService {
     const sameProvider = current?.provider.id === target.id;
     const blocked = sameProvider ? providerBlock(state, target, now, targetModel) : unavailability(state, target, now, targetModel);
     if (blocked) throw new PlanError(`${target.displayName} is not eligible: ${describeBlock(blocked)}`);
-    const { requires } = effectivePolicy(config, agent.id);
+    const a = state.agents[agent.id];
+    if (agent.hasManagedAiConnection) throw new PlanError("Paperclip manages this agent's AI connection.");
+    const returningHome = a?.home?.providerId === target.id && a.home.model === targetModel;
+    if (targetModel && !target.models.includes(targetModel) && !returningHome) throw new PlanError("Model is not enabled for this provider.");
+    const { requires } = effectivePolicy(config, agent.id, this.requirements(agent, a));
     const missing = requires.filter((c) => !target.capabilities.includes(c));
     if (missing.length) throw new PlanError(`${target.displayName} lacks required capabilities: ${missing.join(", ")}`);
     return buildSwitchPlan({ agentId: agent.id, currentAdapterType: agent.adapterType, from: current?.provider ?? null, fromModel: current?.model ?? null, to: target, model: targetModel });
@@ -696,7 +805,7 @@ export class RouterService {
     const now = this.now();
     if (config.mode === "observe") throw new PlanError("The router is in observe mode; switching is disabled.");
     const a = state.agents[input.agent.id];
-    if (a?.activeRunIds.length) throw new PlanError("The agent has an active run. A running task is never interrupted to switch providers.");
+    if (a?.activeRunIds.length || input.agent.status === "running") throw new PlanError("The agent has an active run. A running task is never interrupted to switch providers.");
     const hold = this.switchHold(config, a, now, input.kind);
     if (hold) throw new PlanError(`Switching is on hold to prevent flapping: ${hold}.`);
     let decision: RoutingDecision | null = null;
@@ -709,7 +818,7 @@ export class RouterService {
         targetId = home.providerId;
         targetModel = home.model;
       } else {
-        decision = decideTarget({ config, state, budget, agentId: input.agent.id, now, current: this.current(config, input.agent) });
+        decision = decideTarget({ config, state, budget, agentId: input.agent.id, now, current: this.current(config, input.agent), task: this.requirements(input.agent, a) });
         if (!decision.selected) throw new PlanError(decision.reason);
         targetId = decision.selected;
         targetModel = decision.selectedModel;

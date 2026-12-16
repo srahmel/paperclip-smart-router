@@ -96,23 +96,30 @@ export class HostApi {
     return [...revisions].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0].id;
   }
 
-  async switchAdapter(source: AdapterSource, patch: SwitchPlan["patch"], restoreRevisionId: string | null): Promise<void> {
+  async switchAdapter(source: AdapterSource, patch: SwitchPlan["patch"], restoreRevisionId: string | null, beforeWrite?: () => Promise<void>): Promise<void> {
     const path = this.agentPath(source.id);
-    await applyAdapterTransition((method, suffix, body) => this.request(method, path + suffix, body), source, patch, restoreRevisionId);
+    await applyAdapterTransition(async (method, suffix, body) => {
+      if (method !== "GET") await beforeWrite?.();
+      return this.request(method, path + suffix, body);
+    }, source, patch, restoreRevisionId);
   }
 
   /** Requests an idempotent retry of the exact failed run on the current configuration. */
   async retryFailedRun(agentId: string, failedRunId: string): Promise<boolean> {
     if (!UUID.test(failedRunId)) throw new HostApiError("invalid run id", 0);
     const path = `${this.agentPath(agentId)}/wakeup`;
-    const receipt = await retryTransient(() => this.request<{ status?: string }>("POST", path, {
+    const receipt = await this.request<{ status?: string; id?: string; retryOfRunId?: string; agentId?: string }>("POST", path, {
       source: "on_demand",
       triggerDetail: "manual",
       reason: "retry_failed_run",
       failedRunId,
       idempotencyKey: `smart-router:${failedRunId}`,
-    }));
-    return receipt?.status !== "skipped";
+    });
+    if (receipt?.status === "skipped") return false;
+    if (!receipt?.id || !UUID.test(receipt.id) || receipt.agentId !== agentId || receipt.retryOfRunId !== failedRunId) {
+      throw new HostApiError("Paperclip did not confirm the exact successor run. Check the task before retrying.", 0);
+    }
+    return true;
   }
 
   /** One internal follow-up for an interrupted run, assigned without modifying its original task. */

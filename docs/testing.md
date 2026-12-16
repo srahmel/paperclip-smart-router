@@ -13,7 +13,7 @@ The 22 acceptance scenarios run with `modelFailover` off, so each subscription i
 | --- | --- |
 | `tests/acceptance.test.ts` | The 22 acceptance scenarios against the routing service |
 | `tests/classify.test.ts` | Real adapter error codes (`codex_local`, `claude_local`, `gemini_local`); reset handling |
-| `tests/plugin.test.ts` | Worker with the official `@paperclipai/plugin-sdk/testing` harness: capabilities, events → recommendation, activity and audit row, board-only actions, configuration validation, agent ledger tools with cross-agent protection, handler fault isolation, automatic switch end to end against a mocked Paperclip API (PATCH body, bearer header, exact failed-run retry, no key in any output), auto mode without a key |
+| `tests/plugin.test.ts` | Official Paperclip harness with simulated heartbeat rows and scheduled jobs. Covers scope rejection, state recovery, audit replay, capability checks, board-only actions, ledger protection, latest-run checks and a mocked switch and exact retry. |
 | `tests/cli.test.ts` | CLI detection: adapter list parsing, which login signals are trusted, environment test summary, login-based blocking and its release |
 | `tests/setup-script.test.ts` | Cross-platform setup script: options, local-only API address, key never on a command line or in output, company selection, missing CLI login |
 | `tests/form.test.ts` | Settings form helpers: field and provider edits stay valid, minute conversion, list toggles |

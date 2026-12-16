@@ -66,6 +66,8 @@ describe("model failover", () => {
     assert.equal(again.classification.kind, "model_unavailable");
     assert.ok(r.decision?.selected);
     assert.notDeepEqual([r.decision?.selected, r.decision?.selectedModel], ["codex", "gpt-5.6-sol"]);
+    const third = await fail(service, agent, "r3", { errorCode: "model_not_found" });
+    assert.deepEqual([third.decision?.selected, third.decision?.selectedModel], ["codex", "gpt-6.2-sol"]);
   });
 
   it("charges the whole subscription when model failover is off", async () => {
@@ -92,6 +94,27 @@ describe("model failover", () => {
     assert.deepEqual(codex.modelLimits.map((l) => l!.model), ["gpt-6.2-sol"]);
   });
 
+  it("keeps a new limit when older work completes, until a fresh run succeeds", async () => {
+    const { service, clock, sink } = await autoService();
+    const agent = codexAgent(1);
+    const before = clock.now().toISOString();
+    const success = (startedAt: string | null, runId: string) => service.recordRunSucceeded({
+      companyId: COMPANY, agentId: agent.id, runId, startedAt, finishedAt: clock.now().toISOString(),
+    }, agent);
+    clock.advance(10);
+    await fail(service, agent, "limited");
+    clock.advance(10);
+    const after = clock.now().toISOString();
+    await success(before, "older");
+    await success(null, "missing-start");
+    assert.equal(sink.filter((e) => e.type === "provider_success").length, 0);
+    assert.equal((await service.autoActions(COMPANY, [agent])).length, 1);
+    clock.advance(5);
+    await success(after, "newer");
+    assert.equal(sink.filter((e) => e.type === "provider_success").length, 1);
+    assert.equal((await service.autoActions(COMPANY, [agent])).length, 0);
+  });
+
   it("uses reset times only when the provider reported them", async () => {
     const { service } = await autoService();
     const reset = "2026-12-10T13:00:00.000Z";
@@ -108,6 +131,42 @@ describe("model failover", () => {
 });
 
 describe("automatic switching", () => {
+  it("uses the configured model order for recurring adapter 429s and keeps healthy models in place", async () => {
+    const { service, clock } = await autoService();
+    const original = onModel(codexAgent(1), "codex_local", "gpt-6-astra");
+    const healthy = codexAgent(2);
+    const report = (id: string) => fail(service, original, id, {
+      errorCode: "adapter_failed", error: "exceeded retry limit, last status: 429 Too Many Requests",
+    });
+    await report("r1");
+    assert.deepEqual(await service.autoActions(COMPANY, [original, healthy]), []);
+    await report("r2");
+    await service.recordRunSucceeded({ companyId: COMPANY, agentId: healthy.id, runId: "other-model" }, healthy);
+    await report("r3");
+    const actions = await service.autoActions(COMPANY, [original, healthy]);
+    assert.deepEqual(actions.map((a) => [a.agent.id, a.toProviderId, a.toModel]), [[original.id, "codex", "gpt-6.2-sol"]]);
+    const moved = codexAgent(1);
+    await service.recordSwitch({ companyId: COMPANY, agent: original, fromProviderId: "codex", toProviderId: "codex",
+      fromModel: "gpt-6-astra", toModel: "gpt-6.2-sol", kind: "failover", restoreRevisionId: REV_HOME,
+      appliedRevisionId: REV_APPLIED, actorUserId: null, automatic: true, reason: actions[0].reason });
+    clock.advance(4 * 3600 + 1);
+    await service.tick();
+    const [restore] = await service.autoActions(COMPANY, [moved]);
+    assert.equal(restore.toModel, "gpt-6-astra");
+    assert.equal(restore.expectedRevisionId, REV_APPLIED);
+    await assert.rejects(service.planSwitch({ agent: healthy, targetProviderId: "codex", targetModel: "gpt-6-astra", kind: "failover" }), /not enabled/);
+  });
+
+  it("respects manual policy, managed connections, capability requirements and live status", async () => {
+    const { service } = await makeService((c) => ({ ...c, mode: "auto", agentPolicies: {
+      [agentId(1)]: { strategy: "manual", manualProvider: "claude" },
+    } }));
+    await fail(service, codexAgent(5), "r1", { error: "You've hit your usage limit" });
+    const candidates = [codexAgent(1), codexAgent(2, { hasManagedAiConnection: true }),
+      codexAgent(3, { requires: ["managed_mcp"] }), codexAgent(4, { status: "running" }), codexAgent(5)];
+    assert.deepEqual((await service.autoActions(COMPANY, candidates)).map((a) => a.agent.id), [agentId(5)]);
+  });
+
   it("plans a failover with the failed run to retry, then a restore when the limit resets", async () => {
     const { service, clock } = await autoService();
     const agent = codexAgent(1);
@@ -116,7 +175,7 @@ describe("automatic switching", () => {
     assert.equal(rest.length, 0);
     assert.equal(failover.kind, "failover");
     assert.deepEqual(failover.patch, { adapterType: "codex_local", adapterConfig: { model: "gpt-5.6-sol" } });
-    assert.equal(failover.failedRunId, "11111111-aaaa-4aaa-8aaa-111111111111");
+    assert.equal(failover.interruptedRunId, "11111111-aaaa-4aaa-8aaa-111111111111");
 
     await service.recordSwitch({ companyId: COMPANY, agent, fromProviderId: "codex", toProviderId: "codex", fromModel: "gpt-6.2-sol", toModel: "gpt-5.6-sol", kind: "failover", restoreRevisionId: REV_HOME, appliedRevisionId: REV_APPLIED, actorUserId: null, automatic: true, reason: "limit" });
     const moved = onModel(agent, "codex_local", "gpt-5.6-sol");
@@ -174,7 +233,7 @@ describe("automatic switching", () => {
     await fail(service, a1, "r1");
     const actions = await service.autoActions(COMPANY, [a1, a2, a3]);
     assert.deepEqual(actions.map((a) => a.agent.id).sort(), [a1.id, a2.id].sort(), "the shared limit moves idle agents proactively");
-    assert.equal(actions.find((a) => a.agent.id === a2.id)!.failedRunId, null, "no run to retry for an agent that did not fail");
+    assert.equal(actions.find((a) => a.agent.id === a2.id)!.interruptedRunId, null, "no run to retry for an agent that did not fail");
   });
 
   it("does nothing outside auto mode", async () => {
@@ -220,6 +279,19 @@ describe("configuration", () => {
 });
 
 describe("Paperclip API client", () => {
+  it("requires a receipt for the exact failed run and never retries a missing response", async () => {
+    for (const data of [null, {}, { id: REV_HOME, agentId: agentId(2), retryOfRunId: REV_APPLIED },
+      { id: REV_HOME, agentId: agentId(1), retryOfRunId: REV_HOME }]) {
+      let attempts = 0;
+      const api = new HostApi("http://127.0.0.1:3100", async () => "test-key", async () => {
+        attempts++;
+        return { ok: true, status: 202, text: async () => JSON.stringify(data) };
+      });
+      await assert.rejects(api.retryFailedRun(agentId(1), REV_APPLIED), /did not confirm the exact successor/);
+      assert.equal(attempts, 1);
+    }
+  });
+
   it("only accepts loopback addresses without credentials", () => {
     assert.equal(parseApiBase("http://127.0.0.1:3100/"), "http://127.0.0.1:3100");
     assert.equal(parseApiBase("http://localhost:3100"), "http://localhost:3100");

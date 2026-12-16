@@ -1,6 +1,6 @@
 import { useHostContext, useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
 import { useEffect, useState, type ReactNode } from "react";
-import { listSecrets, pluginSettings, savePluginSettings, adapterList, adapterModels, loginSignal, testEnvironment, latestRevisionId, switchAdapter, wake } from "./api.ts";
+import { listSecrets, pluginSettings, savePluginSettings, adapterList, adapterModels, loginSignal, testEnvironment, latestRevisionId, switchAdapter } from "./api.ts";
 import type { AdapterSource } from "../core/adapter-transition.ts";
 import { isLocalCli, loginCheckReliable, parseAdapterList, parseLoginSignal, summarizeEnvironmentTest, type AdapterInfo, type CliTestSummary, type LoginSignal } from "../core/cli.ts";
 import { setField, setProviderField, toMinutes, toSeconds, toggleListItem } from "../core/form.ts";
@@ -50,6 +50,8 @@ type Overview = {
   mode: "observe" | "assist" | "auto";
   autoSwitch: { ready: boolean; detail: string };
   maintenanceError: string | null;
+  lastMaintenance: string | null;
+  version: string;
   generatedAt: string;
   providers: Provider[];
   agents: AgentRow[];
@@ -82,7 +84,11 @@ function Status({ provider }: { provider: Provider }) {
 export function RouterWidget() {
   const { companyId } = useHostContext();
   const navigation = useHostNavigation();
-  const { data, error } = usePluginData<Overview>("overview", companyId ? { companyId } : undefined);
+  const { data, error, refresh } = usePluginData<Overview>("overview", companyId ? { companyId } : undefined);
+  useEffect(() => {
+    const timer = setInterval(() => refresh(), 60_000);
+    return () => clearInterval(timer);
+  }, [refresh]);
   if (!companyId) return null;
   if (error) return <div className="sr-error">Smart Router status unavailable.</div>;
   if (!data) return <div className="sr-muted">Loading provider status…</div>;
@@ -96,7 +102,8 @@ export function RouterWidget() {
           <Status provider={p} />
         </div>
       ))}
-      <div className="sr-muted">{pending ? `${pending} agent(s) have a routing recommendation.` : "No routing action needed."}</div>
+      {data.maintenanceError ? <p className="sr-error" role="alert">Routing check failed. {data.maintenanceError}</p>
+        : <div className="sr-muted">{pending ? `${pending} agent(s) have a routing recommendation.` : "No routing action needed."}</div>}
       <a {...navigation.linkProps("/company/settings/instance/plugins/srahmel.smart-router")} className="sr-muted">Open Smart Router settings</a>
     </div>
   );
@@ -134,12 +141,13 @@ export function RouterPage() {
         <div>
           <h1>Smart Router</h1>
           <div className="sr-muted">
-            {data ? `Mode: ${MODE_LABEL[data.mode]} · updated ${fmt(data.generatedAt)}` : "Loading…"}
+            {data ? `v${data.version} · ${MODE_LABEL[data.mode]} · Last successful check: ${fmt(data.lastMaintenance)}` : "Loading…"}
           </div>
         </div>
         <button className="sr-btn" onClick={refreshAll}>Refresh</button>
       </div>
       {overview.error && <div className="sr-error">{overview.error.message}</div>}
+      {data?.maintenanceError && <p className="sr-error" role="alert">Scheduled routing check failed. {data.maintenanceError}</p>}
       <div className="sr-tabs" role="tablist">
         {tabs.map(([id, text]) => (
           <button key={id} role="tab" className="sr-tab" aria-selected={tab === id} onClick={() => setTab(id)}>{text}</button>
@@ -192,10 +200,9 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
         appliedRevisionId,
         reason: agent.recommendation?.reason ?? "operator decision",
       });
-      if (kind === "failover" && agent.lastFailedIssueId && window.confirm("Wake the agent now so it continues its interrupted task on the new provider?")) {
-        await wake(agent.agentId, "Smart Router: continue after provider switch");
-      }
-      toast({ title: `${agent.name} now uses ${target(plan.toProviderId, plan.toModel)}`, tone: "success" });
+      const reminder = kind === "failover" && agent.lastFailedIssueId && data.mode === "assist"
+        ? " Review the task and any external actions before retrying its failed run in Paperclip." : "";
+      toast({ title: `${agent.name} now uses ${target(plan.toProviderId, plan.toModel)}.${reminder}`, tone: "success" });
       onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Switch failed");
@@ -213,7 +220,6 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
           {data.autoSwitch.ready ? "" : ` Status: ${data.autoSwitch.detail}`}
         </p>
       )}
-      {data.maintenanceError && <p className="sr-error" role="status">Scheduled routing check failed. {data.maintenanceError}</p>}
       {error && <p className="sr-error" role="alert">{error}</p>}
       <div className="sr-table-wrap">
         <table>

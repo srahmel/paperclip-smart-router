@@ -27,6 +27,8 @@ const WAIT_CODES = new Set(["provider_limit_wait"]);
 /** Conservative wording fallbacks, used only when no structured code exists. */
 const QUOTA_TEXT = /usage limit|quota (?:has been )?(?:exceeded|exhausted)|out of (?:credits|usage)|limit reached for/i;
 const RATE_TEXT = /rate.?limit|too many requests|\b429\b/i;
+// This is the adapter's own terminal status, not a 429 mentioned in task output.
+const ADAPTER_RATE_LIMIT = /^exceeded retry limit,\s*last status:\s*429(?:\s+too many requests)?[.!]?$/i;
 /** The provider refused the model itself (e.g. Codex: "model is not supported when using Codex with a ChatGPT account"). */
 const MODEL_TEXT = /"code"\s*:\s*"model_not_found"|model (?:is )?not supported|unsupported model|model[^.]{0,60}does not exist|unknown model/i;
 const AUTH_TEXT = /not logged in|please (?:log ?in|sign in)|authentication (?:failed|required)|invalid (?:api key|credentials)|token (?:has )?expired/i;
@@ -105,6 +107,10 @@ function classifyCore(input: RunFailureInput, terminalLimitTitle: string): Failu
   if (AUTH_CODE.test(code) || /^refresh_token_/.test(family)) return result("auth_expired", null, `errorCode=${code || family}`);
   if (MODEL_CODES.has(code)) return result("model_unavailable", null, `errorCode=${code}`);
   if (UNAVAILABLE_CODES.has(code)) return result("provider_unavailable", resetAt, `errorCode=${code}`);
+  if (input.status === "failed" && code === "adapter_failed" && !family && !category &&
+      ADAPTER_RATE_LIMIT.test(input.error?.trim() ?? "")) {
+    return result("rate_limited", resetAt, "adapter retry limit reached (HTTP 429)");
+  }
   if (TRANSIENT_CODE.test(code) || family === "transient_upstream") return result("provider_transient", resetAt, `errorCode=${code || family}`);
 
   if (input.status === "failed" && code === "acpx_turn_failed" && CLAUDE_ACCOUNT_LIMIT_TITLE.test(terminalLimitTitle)) {

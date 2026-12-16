@@ -160,6 +160,7 @@ export type HealthStatus = "healthy" | "degraded" | "unavailable" | "unknown";
 
 export interface ModelLimit {
   model: string;
+  recentRateLimits?: string[];
   status: "exhausted" | "rate_limited" | "unavailable";
   resetAt: string | null;
   cooldownUntil: string;
@@ -210,7 +211,7 @@ export interface AgentRoutingState {
   lastProviderId: string | null;
   lastFailedRunId: string | null;
   lastFailedIssueId: string | null;
-  pendingRecoveryRetries: Record<string, { runId: string; requires: Capability[] }>;
+  pendingRecoveryRetries: Record<string, { runId: string; requires: Capability[]; attemptedAt?: string }>;
   /** Where the agent ran before its first failover; restored when available. */
   home: HomeTarget | null;
 }
@@ -250,6 +251,13 @@ export interface RouterState {
   profiles: Record<string, ProfileState>;
   providers: Record<string, ProviderState>;
   agents: Record<string, AgentRoutingState>;
+  feeds?: Record<string, RunFeed>;
+  pendingAudit?: RoutingEvent[];
+}
+
+export interface RunFeed {
+  since: string;
+  seen: Record<string, string>;
 }
 
 export interface RoutingEvent {

@@ -122,7 +122,7 @@ export async function applyAdapterTransition(
       continue;
     }
 
-    const matches = (config: AgentConfiguration) => (useRollback || targetMatches(config)) &&
+    const matches = (config: AgentConfiguration) => targetMatches(config) &&
       sameBindings(savedBindings(config), bindings);
     const after = await readConfiguration().catch((error) => {
       if (isTransientRequestError(error) && isConfiguration(saved) && matches(saved)) return saved;

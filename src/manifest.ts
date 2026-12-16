@@ -29,7 +29,6 @@ const manifest: PaperclipPluginManifestV1 = {
     "issues.read",
     "issues.update",
     "issue.comments.create",
-    "events.subscribe",
     "jobs.schedule",
     "plugin.state.read",
     "plugin.state.write",
@@ -71,7 +70,7 @@ const manifest: PaperclipPluginManifestV1 = {
     {
       jobKey: JOB_MAINTENANCE,
       displayName: "Provider cooldown maintenance",
-      description: "Reactivates models and CLIs whose cooldown expired, applies pending automatic switches and prunes bounded history. Sends no provider requests.",
+      description: "Processes completed Paperclip runs, checks cooldowns, applies pending switches and reconciles interrupted tasks. Sends no provider requests.",
       schedule: "* * * * *",
     },
   ],

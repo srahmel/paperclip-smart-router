@@ -149,7 +149,8 @@ export function decideTarget(input: {
   task?: TaskContext;
 }): RoutingDecision {
   const { config, state, now, current } = input;
-  if (current && current.provider.modelFailover && !current.provider.paid) {
+  if (current && current.provider.enabled && current.provider.modelFailover && !current.provider.paid &&
+      effectivePolicy(config, input.agentId, input.task).strategy !== "manual") {
     const { requires } = effectivePolicy(config, input.agentId, input.task);
     const missing = requires.filter((c) => !current.provider.capabilities.includes(c));
     const providerOk = !providerBlock(state, current.provider, now);

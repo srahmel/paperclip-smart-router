@@ -21,6 +21,8 @@ No gateway and no extra service: agents keep running on the official Codex, Clau
 
 ## How automatic switching works
 
+Every minute the worker reads newly completed Paperclip runs from the existing read-only heartbeat table. It processes each run once and checks for active work before switching. The dashboard warns when a check fails or no check has succeeded for three minutes. See [scheduled maintenance and upstream scope handling](docs/maintenance.md).
+
 Paperclip's plugin API cannot change an agent's adapter or model. Until it can, automatic mode uses a dedicated, expiring Paperclip board API key that the operator stores in Paperclip's own secret store with [`scripts/enable-auto-switch.mjs`](scripts/enable-auto-switch.mjs) (Linux, macOS and Windows; `scripts/enable-auto-switch.ps1` is a Windows wrapper). The worker uses it on `127.0.0.1` for revision-checked agent switches, retries and internal routing incidents. **Without a key there is no automatic switching**: the router recommends the switch and waits for a click. See [ADR 001](docs/adr/001-routing-architecture.md) and [the upstream proposal](docs/upstream-agents-adapter-capability.md).
 
 ## Quick start
