@@ -333,7 +333,9 @@ const plugin = definePlugin({
     const ingest = async (run: RunResult, snapshot: AgentSnapshot | undefined) => {
       const { companyId, agentId, runId, issueId } = run;
       // Do not attribute a late result to a new model or a managed connection.
-      const agent = snapshot && !snapshot.hasManagedAiConnection && (!run.model || run.model === modelOf(snapshot))
+      // Paperclip may defer an unstarted run using evidence from the previous adapter.
+      const agent = snapshot && !snapshot.hasManagedAiConnection &&
+          (run.model ? run.model === modelOf(snapshot) : run.errorCode !== "provider_limit_wait")
         ? snapshot : null;
       if (run.status === "succeeded") return service.recordRunSucceeded(run, agent);
       const issue = issueId && UUID.test(issueId) && run.status !== "cancelled"

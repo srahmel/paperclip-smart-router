@@ -346,7 +346,7 @@ export class RouterService {
   }
 
   async recordRunFailed(
-    input: { companyId: string; agentId: string; runId: string; issueId: string | null; finishedAt?: string } & RunFailureInput,
+    input: { companyId: string; agentId: string; runId: string; issueId: string | null; finishedAt?: string; sourceRunId?: string | null } & RunFailureInput,
     agent: AgentSnapshot | null,
     task?: TaskContext,
   ): Promise<{ classification: FailureClassification; provider: ProviderConfig | null; decision: RoutingDecision | null; reconcile: LedgerEntry[]; recoveryRetryPending: boolean }> {
@@ -415,6 +415,7 @@ export class RouterService {
             resetKnown: classification.resetAt !== null,
             errorCode: input.errorCode ?? null,
             issueId: input.issueId,
+            ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
             finishedAt: input.finishedAt ?? null,
             superseded,
           },

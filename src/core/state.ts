@@ -219,8 +219,8 @@ export function applySuccess(state: RouterState, provider: ProviderConfig, now: 
 }
 
 /**
- * Clears expired cooldowns. Returns the providers that became eligible
- * again. Quota becomes "unknown" (not "available") until a run succeeds.
+ * Clears expired cooldowns. Reports only providers with a usable target
+ * after all remaining limits are considered. Quota stays unknown until success.
  */
 export function expireCooldowns(config: RouterConfig, state: RouterState, now: Date): string[] {
   const t = now.getTime();
@@ -248,9 +248,13 @@ export function expireCooldowns(config: RouterConfig, state: RouterState, now: D
       if (p.health === "unavailable") p.health = "unknown";
       recovered.add(p.providerId);
     }
-    if (p.modelUnavailableUntil && Date.parse(p.modelUnavailableUntil) <= t) p.modelUnavailableUntil = null;
+    if (p.modelUnavailableUntil && Date.parse(p.modelUnavailableUntil) <= t) {
+      p.modelUnavailableUntil = null;
+      recovered.add(p.providerId);
+    }
   }
-  return [...recovered].sort();
+  return config.providers.filter((p) => recovered.has(p.id) && !unavailability(state, p, now))
+    .map((p) => p.id).sort();
 }
 
 export type Unavailability =

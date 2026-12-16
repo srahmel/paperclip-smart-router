@@ -113,6 +113,19 @@ describe("acceptance", () => {
     assert.equal(codex.quota, "unknown", "quota stays unknown until a run succeeds");
   });
 
+  it("keeps quota blocked when only the provider circuit expires", async () => {
+    const { service, clock, sink } = await makeService();
+    const reset = "2026-12-10T11:00:00.000Z";
+    for (const id of ["r1", "r2", "r3"]) await exhaust(service, codexAgent(), id, reset);
+    clock.advance(601);
+    assert.deepEqual(await service.tick(), []);
+    assert.equal(sink.filter((e) => e.type === "provider_recovered").length, 0);
+    assert.equal((await service.overview(COMPANY, [])).providers.find((p) => p.id === "codex")?.blockedReason, "quota_cooldown");
+    clock.advance(3000);
+    assert.deepEqual(await service.tick(), ["codex"]);
+    assert.equal(sink.filter((e) => e.type === "provider_recovered" && e.providerId === "codex").length, 1);
+  });
+
   it("9. authentication expiry blocks the provider until an operator resets it", async () => {
     const { service, clock } = await makeService();
     const r = await service.recordRunFailed({ companyId: COMPANY, agentId: agentId(1), runId: "r1", issueId: null, status: "failed", errorCode: "claude_auth_required", error: "Please run /login" }, claudeAgent(1));

@@ -274,6 +274,20 @@ describe("plugin worker", () => {
       } finally { restore(); }
     });
 
+    it("audits a host wait without blocking the new connection when the waiting run has no model", async () => {
+      const h = await setup();
+      const sourceRunId = "44444444-4444-4444-8444-444444444444";
+      await h.collect({ ...failed(RUN, "provider_limit_wait", "held by Paperclip"), agentId: agentId(2),
+        status: "cancelled", model: null, sourceRunId, retryNotBefore: new Date(Date.now() + 3_600_000).toISOString() });
+      const { providers } = await h.getData<{ providers: Array<{ id: string; eligible: boolean }> }>("overview", { companyId: COMPANY });
+      assert.equal(providers.find((p) => p.id === "claude")?.eligible, true);
+      const events = await h.getData<Array<{ type: string; providerId: string | null; detail: { sourceRunId: string; resetKnown: boolean } }>>("events", { companyId: COMPANY });
+      const event = events.find((e) => e.type === "provider_failure")!;
+      assert.equal(event.providerId, null);
+      assert.equal(event.detail.sourceRunId, sourceRunId);
+      assert.equal(event.detail.resetKnown, true);
+    });
+
     it("cools down a single adapter 429 and lets a newer native attempt own the recovery", async () => {
       const { h, calls, restore } = await autoSetup();
       try {

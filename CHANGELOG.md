@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.17 – 2026-12-16
+
+- Report recovery only after checking remaining provider limits. Keep an unstarted Paperclip wait from blocking a different adapter and link it to the original run.
+
 ## 0.7.16 – 2026-12-16
 
 - Keep checking API access while blocked tasks are pending. Verify access before recording a retry attempt.
