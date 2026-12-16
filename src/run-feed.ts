@@ -7,6 +7,7 @@ export type RunResult = RunFailureInput & {
   runId: string;
   agentId: string;
   issueId: string | null;
+  contextIssueId?: string | null;
   sourceRunId?: string | null;
   adapterType?: string | null;
   managedConnection?: boolean;
@@ -21,6 +22,7 @@ export const TERMINAL_RUNS = `SELECT id AS "runId", company_id AS "companyId", a
        error_code AS "errorCode", left(error, 2000) AS error,
        COALESCE(issue_id::text, native_issue_id::text, NULLIF(context_snapshot ->> 'issueId', ''),
                 NULLIF(context_snapshot ->> 'taskId', '')) AS "issueId",
+       context_snapshot ->> 'issueId' AS "contextIssueId",
        usage_json ->> 'model' AS model, result_json ->> 'errorFamily' AS "errorFamily",
        runner_profile_json #>> '{adapterDispatch,adapterType}' AS "adapterType",
        jsonb_typeof(context_snapshot -> 'aiConnection') IS NOT DISTINCT FROM 'object' AS "managedConnection",

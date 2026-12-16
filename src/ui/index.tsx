@@ -62,6 +62,7 @@ type RecoveryStatus = {
   issueId: string; identifier: string; agent: string; state: string; owner: string; nextStep: string;
   adapterType: string | null; model: string | null;
   sourceAt: string; processStartedAt: string | null; progressAt: string | null;
+  runId: string; evidence?: { action: string; at: string } | null;
   scheduledAt: string | null; secondsToStart: number | null; nextStartAt: string | null; nextProgressAt: string | null;
 };
 type LedgerEntry = { scopeKey: string; key: string; kind: string; summary: string; status: string; issueId: string | null; updatedAt: string; reference: string | null };
@@ -383,24 +384,27 @@ function Recovery({ companyId }: { companyId: string }) {
   }, [refresh]);
   if (error) return <p role="alert" className="sr-error">Recovery status unavailable. {error.message}</p>;
   if (!data) return <p>Loading recovery status…</p>;
-  if (!data.length) return <p>No recent tasks delayed by a provider limit.</p>;
+  if (!data.length) return <p>No provider interruptions recorded on tasks in the last seven days.</p>;
   return (
     <div className="sr-table-wrap">
       <table>
+        <caption>Last seven days · Up to 30 recent tasks. Process output alone does not verify progress.</caption>
         <thead><tr><th>Task</th><th>Recovery</th><th>Execution evidence</th><th>Owner and next step</th></tr></thead>
         <tbody>
           {data.map((r) => (
             <tr key={r.issueId}>
               <td><a {...navigation.linkProps(`/issues/${r.issueId}`)}>{r.identifier ?? r.issueId}</a><div className="sr-muted">{r.agent}</div></td>
-              <td>{r.state}<div className="sr-muted">Limit or wait {fmt(r.sourceAt)}</div></td>
+              <td>{r.state}<div className="sr-muted">Interruption {fmt(r.sourceAt)}</div></td>
               <td>
                 {r.adapterType && <div>{r.adapterType}{r.model ? ` · ${r.model}` : ""}</div>}
                 {r.scheduledAt && !r.processStartedAt && <div>Scheduled {fmt(r.scheduledAt)}</div>}
                 {r.processStartedAt && <div>Process started {fmt(r.processStartedAt)}</div>}
-                {r.progressAt && <div>Last output or action {fmt(r.progressAt)}</div>}
+                {r.progressAt && <div>Last output {fmt(r.progressAt)}</div>}
+                {r.evidence && <div><strong>{label(r.evidence.action.replace(/^issue\./, ""))}</strong> {fmt(r.evidence.at)}</div>}
+                <div className="sr-muted" title={r.runId}>Run {r.runId.slice(0, 8)}</div>
                 {r.secondsToStart === null ? <div className="sr-muted">No successor process observed</div>
-                  : <div className="sr-muted">First process after the limit {fmt(r.nextStartAt)} ({r.secondsToStart} s)
-                    {r.nextProgressAt && <div>Output or action {fmt(r.nextProgressAt)}</div>}</div>}
+                  : <div className="sr-muted">First process after interruption {fmt(r.nextStartAt)} ({r.secondsToStart} s)
+                    {r.nextProgressAt && <div>Output {fmt(r.nextProgressAt)}</div>}</div>}
               </td>
               <td><strong>{r.owner}</strong><div>{r.nextStep}</div></td>
             </tr>

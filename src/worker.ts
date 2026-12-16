@@ -1,6 +1,8 @@
 import { definePlugin, runWorker, type PluginContext, type PluginHealthDiagnostics } from "@paperclipai/plugin-sdk";
 import { collectRuns, isScopeConflict, scoped, type RunResult } from "./run-feed.ts";
 import { getRecoveryRows, latestRecoveryRun, matchesRunAdapter, recoveryStatus } from "./recovery.ts";
+import { RecoveryChecks, matchesContinuation } from "./recovery-checks.ts";
+import { effectivePolicy } from "./core/select.ts";
 import { AdapterVerificationError } from "./core/adapter-transition.ts";
 import { ConfigError, modelOf } from "./core/config.ts";
 import { LedgerError } from "./core/ledger.ts";
@@ -76,6 +78,7 @@ const plugin = definePlugin({
   async setup(ctx) {
     const started = new Date();
     const store = stateStore(ctx);
+    const checks = new RecoveryChecks(store);
     const service = new RouterService({
       store,
       onEvent: async (event: RoutingEvent) => {
@@ -200,6 +203,7 @@ const plugin = definePlugin({
       if (!successor) {
         throw new Error("Paperclip skipped this retry. Check the current task before resuming.");
       }
+      await checks.track(companyId, issueId, agent.id, runId, successor);
       await service.finishRecoveryRetry(retry, successor);
     };
 
@@ -246,6 +250,48 @@ const plugin = definePlugin({
       } catch (err) {
         ctx.logger.error("could not deliver routing escalation", { issueId, error: redactText(String(err), 200) });
       }
+    };
+
+    const inspectRecoveries = async (companyId: string) => {
+      const config = await service.config();
+      if (config.mode !== "auto") return;
+      let access: ReturnType<typeof hostApi> | undefined;
+      const api = () => access ??= hostApi(companyId);
+      await checks.inspect(companyId, {
+        rows: batch => getRecoveryRows(ctx, companyId, batch),
+        evidence: async row => {
+          const issue = await scoped(() => ctx.issues.get(row.issueId, companyId));
+          if (!issue || issue.conversationAgentId || isRoutingIncidentTask(routingTask(issue))) return null;
+          const client = await api();
+          if ("error" in client) throw new Error("Task evidence unavailable");
+          return client.api.taskEvidence({ companyId, issueId: row.issueId, agentId: row.agentId,
+            runId: row.runId, processStartedAt: row.processStartedAt!, finishedAt: row.finishedAt! });
+        },
+        notify: async (check, reason, row) => {
+          const { issueId, agentId, sourceRunId } = check;
+          ctx.logger.warn(reason, { companyId, issueId, sourceRunId, runId: check.runId });
+          // A routing follow-up is safe only for an idle, still assigned terminal run.
+          if (!row || !matchesContinuation(row, check.expected) ||
+              !["succeeded", "failed", "timed_out", "interrupted"].includes(row.status)) return;
+          const issue = await scoped(() => ctx.issues.get(issueId, companyId));
+          if (!issue || issue.assigneeAgentId !== agentId || issue.conversationAgentId ||
+              !["todo", "in_progress"].includes(issue.status) || isRoutingIncidentTask(routingTask(issue)) ||
+              effectivePolicy(config, agentId, routingTask(issue)).strategy === "manual") return;
+          const owner = await getAgent(agentId, companyId);
+          if (!owner || owner.status !== "idle" || owner.hasManagedAiConnection ||
+              (await service.ledgerEntries(companyId, { issueId })).some(entry =>
+                ["pending", "ambiguous", "succeeded", "resolved_done"].includes(entry.status))) return;
+          const client = await api();
+          if ("error" in client) return;
+          const latest = await latestRecoveryRun(ctx, companyId, issueId);
+          if (latest?.id !== row.runId || latest.hasLiveRun || latest.agentId !== agentId ||
+              latest.contextIssueId !== issueId || await reconcileRunningRuns(companyId, [agentId])) return;
+          const execution = await client.api.issueExecution(issueId);
+          if (execution?.runId !== row.runId || execution.agentId !== agentId || execution.recoveryAction ||
+              execution.execution?.phase !== (row.status === "succeeded" ? "completed" : "failed")) return;
+          await escalateRouting(client.api, owner, issueId, sourceRunId, reason);
+        },
+      });
     };
 
     const KEY_CHECK_INTERVAL_MS = 10 * 60_000;
@@ -333,11 +379,21 @@ const plugin = definePlugin({
     // use durable run rows instead, through the same classifier and routing service.
     const ingest = async (run: RunResult, snapshot: AgentSnapshot | undefined) => {
       const { companyId, agentId, runId, issueId } = run;
-      const agent = snapshot && matchesRunAdapter(run, snapshot) ? snapshot : null;
+      const staleContext = run.contextIssueId && issueId !== run.contextIssueId;
+      const agent = !staleContext && snapshot && matchesRunAdapter(run, snapshot) ? snapshot : null;
       if (run.status === "succeeded") return service.recordRunSucceeded(run, agent);
-      const issue = issueId && UUID.test(issueId) && run.status !== "cancelled"
+      const issue = !staleContext && issueId && UUID.test(issueId) && run.status !== "cancelled"
         ? await scoped(() => ctx.issues.get(issueId, companyId)) : null;
       const result = await service.recordRunFailed(run, agent, issue ? routingTask(issue) : undefined);
+      // An unstarted host wait often has no model. Observe its original source
+      // without charging the current adapter or replaying the host schedule.
+      const waitSource = result.classification.kind === "provider_wait" ? run.sourceRunId : null;
+      if (snapshot && issueId && UUID.test(issueId) && UUID.test(runId) && run.contextIssueId === issueId &&
+          (result.recoveryRetryPending || (waitSource && UUID.test(waitSource) &&
+            (await service.config()).mode === "auto")) && !result.reconcile.length &&
+          Date.now() - Date.parse(run.finishedAt) <= 15 * 60_000) {
+        await checks.track(companyId, issueId, agentId, waitSource ?? runId);
+      }
       for (const entry of result.reconcile) {
         if (entry.issueId && entry.issueId === issue?.id && issue.assigneeAgentId === agentId &&
             ["todo", "in_progress"].includes(issue.status) && !await reconcileRunningRuns(companyId, [agentId])) {
@@ -397,6 +453,7 @@ const plugin = definePlugin({
         }
         await service.tick();
         for (const company of companies) await sweep(company.id);
+        for (const company of companies) await inspectRecoveries(company.id);
         const completed = { lastSuccess: new Date().toISOString(), error: null, processed };
         await store.set("maintenance", completed);
         monitor = completed;
@@ -426,15 +483,22 @@ const plugin = definePlugin({
     });
     ctx.data.register("recovery-status", async (params) => {
       const companyId = str(params, "companyId", UUID);
-      const [rows, ledger, claims] = await Promise.all([
-        getRecoveryRows(ctx, companyId), service.ledgerEntries(companyId), service.recoveryClaims(companyId),
+      const [rows, ledger, claims, watched] = await Promise.all([
+        getRecoveryRows(ctx, companyId), service.ledgerEntries(companyId), service.recoveryClaims(companyId), checks.load(companyId),
       ]);
       return (await Promise.all(rows.filter((row) => UUID.test(row.issueId)).map(async (row) => {
         const [issue, agent] = await Promise.all([
           scoped(() => ctx.issues.get(row.issueId, companyId)),
           getAgent(row.agentId, companyId),
         ]);
-        if (!issue || issue.conversationAgentId) return null;
+        if (!issue || issue.conversationAgentId || isRoutingIncidentTask(routingTask(issue))) return null;
+        const check = watched[row.sourceRunId];
+        if (check?.issueId === row.issueId && check.agentId === row.sourceAgentId) {
+          if (check.runId === row.runId && matchesContinuation(row, check.expected)) row.evidence = check.evidence;
+          if (!row.evidence && (!check.runId || check.runId === row.runId)) row.review = check.review;
+        }
+        if (row.runId !== row.sourceRunId && !matchesContinuation(row, check?.expected))
+          row.review = "Continuation identity or execution context changed";
         const action = ledger.find((entry) => entry.issueId === issue.id &&
           ["pending", "ambiguous", "succeeded", "resolved_done"].includes(entry.status));
         return { ...recoveryStatus(row, issue.status, action?.status ?? null, claims.has(row.runId)),

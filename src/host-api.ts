@@ -6,12 +6,13 @@
  *
  * - it only talks to a loopback address (no SSRF surface);
  * - it reaches the agent switch and retry endpoints, the issue execution
- *   projection and the company issue endpoint used for internal incidents;
+ *   projection, recent original-task activity and the company issue endpoint for incidents;
  * - the key is resolved by the caller for each operation, never cached, and
  *   never appears in errors, logs or events.
  */
 
 import { applyAdapterTransition, retryTransient, type AdapterSource } from "./core/adapter-transition.ts";
+import { taskEvidence } from "./core/task-evidence.ts";
 import type { SwitchPlan } from "./core/switch-plan.ts";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -108,6 +109,16 @@ export class HostApi {
     if (!UUID.test(issueId)) throw new HostApiError("invalid issue id", 0);
     return this.request<{ runId: string; agentId: string; recoveryAction: unknown;
       execution: { phase?: string } | null } | null>("GET", `/issues/${issueId}/execution`);
+  }
+
+  /** Never persist event bodies, issue text or general tool activity. */
+  async taskEvidence(scope: Parameters<typeof taskEvidence>[0]) {
+    if (![scope.companyId, scope.issueId, scope.agentId, scope.runId].every((id) => UUID.test(id))) {
+      throw new HostApiError("invalid task evidence scope", 0);
+    }
+    const events = await this.request<unknown>("GET", `/issues/${scope.issueId}/activity?view=recent`);
+    if (!Array.isArray(events)) throw new HostApiError("Invalid Paperclip activity response", 0);
+    return taskEvidence(scope, events);
   }
 
   /** Requests an idempotent retry of the exact failed run on the current configuration. */
