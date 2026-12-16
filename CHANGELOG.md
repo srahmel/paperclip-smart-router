@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.7.19 – 2026-12-16
+
+- Keep coordinator help issues out of automatic task retries, including renamed incidents and retries already queued before an upgrade.
+- Preserve recovery of the original interrupted task across a restart and check that it resumes only once.
+
 ## 0.7.18 – 2026-12-16
 
 - Match Claude model aliases against the adapter recorded by Paperclip. Detect the five-hour allowance after a switch.

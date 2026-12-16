@@ -5,7 +5,7 @@ import { AdapterVerificationError } from "./core/adapter-transition.ts";
 import { ConfigError, modelOf } from "./core/config.ts";
 import { LedgerError } from "./core/ledger.ts";
 import { redactText } from "./core/redact.ts";
-import { RouterService, type AgentSnapshot } from "./core/service.ts";
+import { isRoutingIncidentTask, RouterService, type AgentSnapshot } from "./core/service.ts";
 import type { DocumentStore } from "./core/store.ts";
 import { PlanError } from "./core/switch-plan.ts";
 import type { RoutingEvent } from "./core/types.ts";
@@ -18,6 +18,11 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 const MODEL = /^[A-Za-z0-9._:/-]{1,100}$/;
 class AgentBusy extends Error {}
+
+function routingTask(issue: { title: string }) {
+  const labels = (issue as { kvLabels?: Record<string, string> }).kvLabels;
+  return { title: issue.title, labels: labels?.["smart-router-incident"] === "true" ? ["smart-router-incident"] : [] };
+}
 
 /** Plugin state (PostgreSQL) as the router's document store. */
 function stateStore(ctx: PluginContext): DocumentStore {
@@ -174,8 +179,8 @@ const plugin = definePlugin({
         scoped(() => ctx.issues.get(issueId, companyId)),
         latestRecoveryRun(ctx, companyId, issueId),
       ]);
-      // A newer attempt (including a scheduled native retry) owns the task.
-      if (!issue || issue.assigneeAgentId !== agent.id || issue.conversationAgentId ||
+      // Retire incident retries persisted by older versions and defer to newer native attempts.
+      if (!issue || isRoutingIncidentTask(routingTask(issue)) || issue.assigneeAgentId !== agent.id || issue.conversationAgentId ||
           ["done", "cancelled"].includes(issue.status) || latest?.id !== runId || latest.agentId !== agent.id ||
           latest.contextIssueId !== issueId || latest.status !== "failed") {
         await service.finishRecoveryRetry(retry, false);
@@ -213,10 +218,8 @@ const plugin = definePlugin({
       const { companyId } = agent;
       try {
         const issue = await ctx.issues.get(issueId, companyId);
-        const labels = (issue as { kvLabels?: Record<string, string> } | null)?.kvLabels;
         if (!issue || issue.assigneeAgentId !== agent.id || issue.conversationAgentId ||
-            ["done", "cancelled"].includes(issue.status) || labels?.["smart-router-incident"] === "true" ||
-            issue.title.startsWith("Smart Router needs help for ")) return;
+            ["done", "cancelled"].includes(issue.status) || isRoutingIncidentTask(routingTask(issue))) return;
         const key = { scopeKind: "issue" as const, scopeId: issue.id, namespace: "smart-router", stateKey: "routing-incident" };
         const receipt = await ctx.state.get(key) as { runId?: string; incident?: string } | null;
         if (receipt?.runId === runId && (receipt.incident || !api)) return;
@@ -334,7 +337,7 @@ const plugin = definePlugin({
       if (run.status === "succeeded") return service.recordRunSucceeded(run, agent);
       const issue = issueId && UUID.test(issueId) && run.status !== "cancelled"
         ? await scoped(() => ctx.issues.get(issueId, companyId)) : null;
-      const result = await service.recordRunFailed(run, agent, issue ? { title: issue.title } : undefined);
+      const result = await service.recordRunFailed(run, agent, issue ? routingTask(issue) : undefined);
       for (const entry of result.reconcile) {
         if (entry.issueId && entry.issueId === issue?.id && issue.assigneeAgentId === agentId &&
             ["todo", "in_progress"].includes(issue.status) && !await reconcileRunningRuns(companyId, [agentId])) {

@@ -4,6 +4,8 @@ import { loginCheckReliable } from "./cli.ts";
 const failoverResetKnown = (reason: string) => /(?:quota cooldown|limited) until /.test(reason) && !/reset unknown/.test(reason);
 const preventsUnattendedRetry = (entry: LedgerEntry) =>
   ["pending", "ambiguous", "succeeded", "resolved_done"].includes(entry.status);
+export const isRoutingIncidentTask = (task?: TaskContext) =>
+  task?.title?.startsWith("Smart Router needs help for ") || task?.labels?.includes("smart-router-incident");
 import { commit as commitBudget, parseBudget, pruneBudget, release as releaseBudget, reserve, spend, type BudgetState } from "./budget.ts";
 import { classifyRunFailure, type RunFailureInput } from "./classify.ts";
 import { ConfigError, modelOf, parseConfig, providerForAgent } from "./config.ts";
@@ -393,7 +395,7 @@ export class RouterService {
       if (provider && actionable) {
         decision = decideTarget({ config, state, budget, agentId: input.agentId, now, task: { ...task, requires }, current: { provider, model: agent ? modelOf(agent) : null } });
       }
-      const recoveryRetryPending = config.mode === "auto" && input.status === "failed" && !!input.issueId &&
+      const recoveryRetryPending = config.mode === "auto" && input.status === "failed" && !!input.issueId && !isRoutingIncidentTask(task) &&
         !!provider && !superseded && !agent?.hasManagedAiConnection && (rateLimit || !!decision) && policy.strategy !== "manual";
       if (recoveryRetryPending && input.issueId) {
         a.pendingRecoveryRetries[input.issueId] = { runId: input.runId, requires: policy.requires };

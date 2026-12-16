@@ -508,6 +508,32 @@ describe("plugin worker", () => {
       return { h, calls, restore, latest, fail, recover };
     }
 
+    it("does not queue a renamed routing incident even if its label is later removed", async () => {
+      const { h, calls, restore, fail, recover } = await authRecoverySetup();
+      try {
+        const issue = await h.ctx.issues.get(ISSUE, COMPANY);
+        h.seed({ issues: [{ ...issue, kvLabels: { "smart-router-incident": "true" } }] as never });
+        await fail();
+        h.seed({ issues: [{ ...issue, kvLabels: {} }] as never });
+        await recover();
+        await h.runJob("maintenance");
+        assert.ok(!calls.some((c) => c.url.endsWith("/wakeup") || c.url.endsWith("/issues")));
+      } finally { restore(); }
+    });
+
+    it("discards a previously queued incident retry before dispatch", async () => {
+      const { h, calls, restore, fail, recover } = await authRecoverySetup();
+      try {
+        await fail();
+        const issue = await h.ctx.issues.get(ISSUE, COMPANY);
+        h.seed({ issues: [{ ...issue, title: "Smart Router needs help for Agent 1" }] as never });
+        await recover();
+        h.seed({ issues: [issue] as never });
+        await h.runJob("maintenance");
+        assert.ok(!calls.some((c) => c.url.endsWith("/wakeup")));
+      } finally { restore(); }
+    });
+
     it("does not consume a retry when the host refuses access before dispatch", async () => {
       const { h, calls, restore, fail, recover } = await authRecoverySetup();
       try {

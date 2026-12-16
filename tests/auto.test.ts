@@ -7,9 +7,9 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ConfigError, parseConfig, defaultConfig } from "../src/core/config.ts";
 import { HostApi, HostApiError, parseApiBase } from "../src/host-api.ts";
-import type { AgentSnapshot } from "../src/core/service.ts";
+import { RouterService, type AgentSnapshot } from "../src/core/service.ts";
 import type { RouterConfig } from "../src/core/types.ts";
-import { agentId, codexAgent, COMPANY, makeService, quotaFailure } from "./helpers.ts";
+import { agentId, claudeAgent, codexAgent, COMPANY, makeService, quotaFailure } from "./helpers.ts";
 
 const auto = (c: RouterConfig): RouterConfig => ({ ...c, mode: "auto" });
 const asIs = (c: RouterConfig) => c;
@@ -234,6 +234,30 @@ describe("automatic switching", () => {
     const actions = await service.autoActions(COMPANY, [a1, a2, a3]);
     assert.deepEqual(actions.map((a) => a.agent.id).sort(), [a1.id, a2.id].sort(), "the shared limit moves idle agents proactively");
     assert.equal(actions.find((a) => a.agent.id === a2.id)!.interruptedRunId, null, "no run to retry for an agent that did not fail");
+  });
+
+  it("keeps coordinator incident limit failures from creating duplicate recovery retries", async () => {
+    const { service, clock, store } = await makeService(auto, undefined, undefined, asIs);
+    const original = codexAgent(1);
+    const coordinator = codexAgent(9);
+    await service.recordRunFailed({ ...quotaFailure("claude-limited"), agentId: agentId(2), issueId: "claude-issue" }, claudeAgent(2));
+    await service.recordRunFailed({ ...quotaFailure("original-limited"), agentId: original.id, issueId: "original-issue" }, original);
+
+    const incident = await service.recordRunFailed(
+      { ...quotaFailure("incident-limited"), agentId: coordinator.id, issueId: "incident-issue" },
+      coordinator,
+      { title: "Smart Router needs help for Agent 1" },
+    );
+    assert.equal(incident.recoveryRetryPending, false, "router incident help issues should not wake themselves later");
+
+    clock.advance(3601);
+    await service.tick();
+    const restarted = new RouterService({ store, now: clock.now });
+    const ready = await restarted.readyRecoveryRetries(COMPANY, [original, coordinator]);
+    assert.deepEqual(ready.map((retry) => [retry.agent.id, retry.issueId, retry.runId]), [[original.id, "original-issue", "original-limited"]]);
+    assert.equal(await restarted.claimRetry(ready[0]), true);
+    await restarted.finishRecoveryRetry(ready[0], "successor-run");
+    assert.equal((await restarted.readyRecoveryRetries(COMPANY, [original, coordinator])).length, 0, "the interrupted issue is resumed once");
   });
 
   it("does nothing outside auto mode", async () => {
