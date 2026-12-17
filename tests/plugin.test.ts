@@ -110,7 +110,10 @@ describe("plugin worker", () => {
     const coder = overview.agents.find((agent) => agent.agentId === agentId(1));
     assert.deepEqual(coder?.fallbacks, [
       { providerId: "claude", eligible: true, reasons: [] },
-      { providerId: "gemini", eligible: false, reasons: ["missing capabilities: connector_tools"] },
+      { providerId: "gemini", eligible: false, reasons: [
+        "missing capabilities: connector_tools",
+        `connector_tools unverified for agent ${agentId(1)}: Gemini ACP assigned-gateway discovery, allowed read and denied-tool checks are required; the CLI engine drops runtimeMcp. No agent-scoped connector verification is available in this release.`,
+      ] },
     ]);
   });
 

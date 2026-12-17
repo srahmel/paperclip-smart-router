@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.21 – 2026-12-17
+
+- Check the original task for progress after host and router retries, and ignore stale provider schedules once the retry starts.
+- Reuse an existing open routing incident when the same task fails again.
+- Include the Gemini capability checks from 0.7.20 in the combined release.
+
+## 0.7.20 – 2026-12-16
+
+- Explain Gemini's missing per-agent ACP connector verification separately from its unsupported managed-MCP contract. Global capability declarations cannot bypass these checks in selection, model failover, manual switching or recovery.
+- Recognize the observed Gemini ACP session-initialization authentication failure without reclassifying arbitrary session failures or task text.
+- Add simulated Gemini failover, exactly-once recovery, live-work and external-action safety coverage. Record the inconclusive real ACP connector probe; no connector grant is enabled.
+
 ## 0.7.19 – 2026-12-16
 
 - Keep coordinator help issues out of automatic task retries, including renamed incidents and retries already queued before an upgrade.

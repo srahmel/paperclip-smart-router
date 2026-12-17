@@ -20,7 +20,7 @@ import {
   type LedgerState,
 } from "./ledger.ts";
 import { redactText, redactValue } from "./redact.ts";
-import { decide, decideTarget, effectivePolicy, sameTarget, type RoutingDecision, type TaskContext } from "./select.ts";
+import { capabilityReasons, decide, decideTarget, effectivePolicy, sameTarget, type RoutingDecision, type TaskContext } from "./select.ts";
 import { applyFailure, applySuccess, describeBlock, expireCooldowns, parseState, profileState, providerBlock, providerState, resetProvider, unavailability, type Unavailability } from "./state.ts";
 import { Mutex, type DocumentStore } from "./store.ts";
 import { buildSwitchPlan, PlanError, type SwitchPlan } from "./switch-plan.ts";
@@ -709,7 +709,7 @@ export class RouterService {
       return Object.entries(pending.pendingRecoveryRetries).flatMap(([issueId, retry]) => {
         if (retry.attemptedAt) return [];
         const { requires, strategy } = effectivePolicy(config, agent.id, { requires: [...retry.requires, ...(agent.requires ?? [])] });
-        if (strategy === "manual" || unsafeIssues.has(issueId) || !requires.every((capability) => provider.capabilities.includes(capability))) return [];
+        if (strategy === "manual" || unsafeIssues.has(issueId) || capabilityReasons(provider, requires, agent.id).length) return [];
         return [{ agent, issueId, runId: retry.runId, providerId: provider.id }];
       });
     });
@@ -732,6 +732,9 @@ export class RouterService {
           owner.companyId !== agent.companyId || owner.activeRunIds.length ||
           Object.values(ledger.entries).some((entry) => entry.companyId === agent.companyId && entry.issueId === issueId &&
             preventsUnattendedRetry(entry))) return false;
+      const current = this.current(config, agent);
+      const { requires } = effectivePolicy(config, agent.id, { requires: [...retry.requires, ...(agent.requires ?? [])] });
+      if (!current || capabilityReasons(current.provider, requires, agent.id).length) return false;
       retry.attemptedAt = this.now().toISOString();
       await this.deps.store.set(KEYS.state, state);
       return true;
@@ -805,8 +808,8 @@ export class RouterService {
     const returningHome = a?.home?.providerId === target.id && a.home.model === targetModel;
     if (targetModel && !target.models.includes(targetModel) && !returningHome) throw new PlanError("Model is not enabled for this provider.");
     const { requires } = effectivePolicy(config, agent.id, this.requirements(agent, a));
-    const missing = requires.filter((c) => !target.capabilities.includes(c));
-    if (missing.length) throw new PlanError(`${target.displayName} lacks required capabilities: ${missing.join(", ")}`);
+    const missing = capabilityReasons(target, requires, agent.id);
+    if (missing.length) throw new PlanError(`${target.displayName} lacks required capabilities: ${missing.join("; ").replace(/^missing capabilities: /, "")}`);
     return buildSwitchPlan({ agentId: agent.id, currentAdapterType: agent.adapterType, from: current?.provider ?? null, fromModel: current?.model ?? null, to: target, model: targetModel });
   }
 

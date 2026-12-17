@@ -26,6 +26,21 @@ export interface RoutingDecision {
   evaluated: CandidateEvaluation[];
 }
 
+/** Global capability declarations cannot substitute for an unverified execution contract. */
+export function capabilityReasons(provider: ProviderConfig, requires: Capability[], agentId: string): string[] {
+  const missing = requires.filter((c) => !provider.capabilities.includes(c));
+  const reasons = missing.length ? [`missing capabilities: ${missing.join(", ")}`] : [];
+  if (provider.adapterType === "gemini_local") {
+    if (requires.includes("connector_tools")) {
+      reasons.push(`connector_tools unverified for agent ${agentId}: Gemini ACP assigned-gateway discovery, allowed read and denied-tool checks are required; the CLI engine drops runtimeMcp. No agent-scoped connector verification is available in this release.`);
+    }
+    if (requires.includes("managed_mcp")) {
+      reasons.push("managed_mcp unsupported by gemini_local: Paperclip's managed-MCP configuration is restricted to codex_local; ACP connector delivery is a separate capability.");
+    }
+  }
+  return reasons;
+}
+
 export function effectivePolicy(config: RouterConfig, agentId: string, task?: TaskContext) {
   const policy = config.agentPolicies[agentId] ?? {};
   const strategy = policy.strategy ?? config.defaultStrategy;
@@ -105,8 +120,7 @@ export function decide(input: {
   for (const provider of candidates) {
     const reasons: string[] = [];
     if (input.exclude?.includes(provider.id)) reasons.push("excluded: current provider failed");
-    const missing = requires.filter((c) => !provider.capabilities.includes(c));
-    if (missing.length) reasons.push(`missing capabilities: ${missing.join(", ")}`);
+    reasons.push(...capabilityReasons(provider, requires, agentId));
     if (!provider.models.length) reasons.push("no model configured");
     const blocked = unavailability(state, provider, now);
     if (blocked) reasons.push(describeBlock(blocked));
@@ -152,7 +166,7 @@ export function decideTarget(input: {
   if (current && current.provider.enabled && current.provider.modelFailover && !current.provider.paid &&
       effectivePolicy(config, input.agentId, input.task).strategy !== "manual") {
     const { requires } = effectivePolicy(config, input.agentId, input.task);
-    const missing = requires.filter((c) => !current.provider.capabilities.includes(c));
+    const missing = capabilityReasons(current.provider, requires, input.agentId);
     const providerOk = !providerBlock(state, current.provider, now);
     const model = providerOk && !missing.length ? pickModel(state, current.provider, now, [current.model]) : null;
     if (model) {

@@ -108,6 +108,10 @@ function classifyCore(input: RunFailureInput, terminalLimitTitle: string): Failu
   // 2. Adapter error code / family.
   if (QUOTA_CODES.has(code) || family === "provider_quota") return result("quota_exhausted", resetAt, `errorCode=${code || family}`);
   if (AUTH_CODE.test(code) || /^refresh_token_/.test(family)) return result("auth_expired", null, `errorCode=${code || family}`);
+  if (input.status === "failed" && code === "acpx_session_init_failed" &&
+      input.error?.trim() === "Gemini API key is missing or not configured.") {
+    return result("auth_expired", null, "Gemini ACP session initialization: authentication missing or not configured");
+  }
   if (MODEL_CODES.has(code)) return result("model_unavailable", null, `errorCode=${code}`);
   if (UNAVAILABLE_CODES.has(code)) return result("provider_unavailable", resetAt, `errorCode=${code}`);
   if (input.status === "failed" && code === "adapter_failed" && !family && !category &&

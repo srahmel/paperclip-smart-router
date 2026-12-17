@@ -74,6 +74,10 @@ The configuration is edited on the Smart Router page (**Settings** tab) and stor
 
 The default requirement `tools + connector_tools` keeps agents that rely on Paperclip connector tools away from providers that would lose them. Relax it per agent when a fallback without connectors is acceptable.
 
+**Gemini execution contract (0.7.20).** Paperclip defaults `gemini_local` to ACP, where the shared engine forwards the assigned, agent-bound runtime MCP gateway. Its explicit CLI engine does not consume `runtimeMcp`. Neither path implements Paperclip's Codex-only managed-MCP configuration. These are separate capabilities: ordinary `tools` does not prove `connector_tools`, and connector delivery does not prove `managed_mcp`.
+
+No agent-specific Gemini connector verification is enabled in this release. The real ACP probe failed during authentication before discovery or a tool call. Adding either capability to Gemini's global list does **not** make it eligible: selection, same-provider model failover, explicit switching and recovery all reject the unverified/unsupported contract. Do not remove connector requirements from agents whose work needs connectors. A future release needs a successful authorized allow/deny probe and a narrowly bound, invalidatable verification mechanism before enabling it. See [the execution-path investigation and evidence](gemini-connector-verification.md).
+
 **Ollama.** A local Ollama route needs a host-specific Codex model-provider configuration with command-line overrides, and overlays are not allowed to set those. The route is therefore observed (failures are classified and cooldowns applied) but not offered as a switch target unless the operator enables it and the agent configuration already carries the provider settings.
 
 ## Strategies
