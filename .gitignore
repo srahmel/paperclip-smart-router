@@ -3,4 +3,12 @@ dist/
 *.tgz
 *.log
 .env*
+!.env.example
+!.env.sample
+!.env.template
 coverage/
+
+# Local output and operating system metadata.
+/output/
+.DS_Store
+Thumbs.db
