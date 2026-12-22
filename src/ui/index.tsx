@@ -361,7 +361,7 @@ function SwitchDialog({ companyId, data, initial, onClose, onChanged }: { compan
           <p className="sr-muted">The router keeps your choice. It moves an agent away only when the new model hits a limit, and back afterwards.</p>
         </>}
         <div className="sr-actions sr-dialog-actions">
-          {busy && <span className="sr-muted" role="status">Switching {busy}…</span>}
+          {busy && <span className="sr-muted" role="status">Switching {busy}…{stopping ? " Stopping a task can take a few minutes. Keep this page open." : ""}</span>}
           <button type="button" className="sr-btn" disabled={busy !== null} onClick={() => ref.current?.close()}>{results ? "Close" : "Cancel"}</button>
           {!results && (
             <button type="button" className="sr-btn sr-btn-primary" disabled={busy !== null || !movable.length || !running.data} onClick={confirm}>

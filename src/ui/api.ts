@@ -58,12 +58,13 @@ const ENDED = new Set(["succeeded", "failed", "cancelled", "timed_out", "interru
 export async function stopRun(runId: string): Promise<void> {
   const path = "/heartbeat-runs/" + encodeURIComponent(runId);
   await request("POST", path + "/cancel", {});
-  for (let i = 0; i < 30; i++) {
+  // A CLI with open tool calls can take minutes to shut down.
+  for (let i = 0; i < 150; i++) {
     const run = await request<{ status?: string } | null>("GET", path);
     if (run?.status && ENDED.has(run.status)) return;
     await new Promise((resolve) => setTimeout(resolve, 2_000));
   }
-  throw new Error("Paperclip did not confirm within a minute that the run stopped.");
+  throw new Error("Paperclip did not confirm within five minutes that the run stopped. Once it has stopped, use Retry on the task");
 }
 
 /** Paperclip's own Retry for a task whose last run is the given one. */

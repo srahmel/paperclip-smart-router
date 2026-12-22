@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.2 – 2026-12-22
+
+- Wait up to five minutes for a stopped run to end. The dialog gave up after one minute, which left the stopped task without a restart when a CLI shut down slowly.
+
 ## 0.8.1 – 2026-12-22
 
 - Keep the agent's own CLI settings when a switch changes the CLI. Paperclip drops them and turns the Codex sandbox bypass on when it is not given, so a manual switch back, or an automatic return for an agent with API-only access bindings, lost tool limits and could loosen the sandbox. The router now sends the settings from the agent's last use of that CLI and refuses to switch if the history cannot be read.
