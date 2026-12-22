@@ -1,8 +1,12 @@
 # Changelog
 
+## 0.8.4 – 2026-12-22
+
+- Correct the description of `dangerouslySkipPermissions`: it takes effect only with `engine: "cli"`. Paperclip's default ACP engine ignores it and approves everything unless `permissionMode` says otherwise. No change in behavior.
+
 ## 0.8.3 – 2026-12-22
 
-- Keep an explicit `dangerouslySkipPermissions: false` when a switch changes the CLI. It was dropped on the way to Claude, which then ran without permission prompts. The router now sends it with every CLI change and does not confirm a switch to Claude that lost it. Agents that never had this setting still use Paperclip's default on Claude, which is to skip the prompts.
+- Keep an explicit `dangerouslySkipPermissions: false` when a switch changes the CLI. It was dropped on the way to Claude. The router now sends it with every CLI change and does not confirm a switch to Claude that lost it.
 
 ## 0.8.2 – 2026-12-22
 

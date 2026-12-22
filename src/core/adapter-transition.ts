@@ -151,7 +151,8 @@ export async function applyAdapterTransition(
       carried = carriedSettings(patch.adapterType, before.adapterConfig, earlier);
     }
     // Never report success when the stored permissions are looser than the ones requested.
-    // Claude skips permission prompts unless the setting is explicitly false.
+    // With engine "cli", Claude skips permission prompts unless the setting is explicitly false.
+    // The default ACP engine ignores this setting and uses permissionMode instead.
     const limitsKept = (config: AgentConfiguration) => CODEX_BYPASS.every((key) => carried[key] !== false || config.adapterConfig[key] !== true) &&
       (patch.adapterType !== "claude_local" || carried.dangerouslySkipPermissions !== false || config.adapterConfig.dangerouslySkipPermissions === false);
     let saved: AgentConfiguration | null;
