@@ -131,6 +131,17 @@ describe("plugin worker", () => {
     assert.ok(events.some((e) => e.type === "switch_applied"));
   });
 
+  it("lists running work with its task before a manual switch", async () => {
+    const h = await setup();
+    const row = { runId: "99999999-9999-4999-8999-999999999999", agentId: agentId(1), startedAt: "2026-12-10T10:00:00.000Z", adapterType: "codex_local", issueId: null };
+    const query = h.ctx.db.query.bind(h.ctx.db);
+    Object.assign(h.ctx.db, { query: (sql: string, params: unknown[]) => sql.includes("ORDER BY started_at") ? Promise.resolve([row]) : query(sql, params) });
+    const runs = await h.getData<Array<Record<string, unknown>>>("running-runs", { companyId: COMPANY });
+    assert.deepEqual(runs, [{ ...row, identifier: null, title: null, canRestart: false, externalAction: false }]);
+    const plan = await h.performAction<{ kind: string; toModel: string }>("plan-switch", { agentId: agentId(1), kind: "manual", targetProviderId: "claude", targetModel: "claude-opus-5-5" }, USER);
+    assert.deepEqual([plan.kind, plan.toModel], ["manual", "claude-opus-5-5"]);
+  });
+
   it("rejects an invalid configuration with a clear message", async () => {
     const h = await setup();
     await assert.rejects(

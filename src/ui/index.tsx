@@ -1,6 +1,6 @@
 import { useHostContext, useHostLocation, useHostNavigation, usePluginAction, usePluginData, usePluginToast } from "@paperclipai/plugin-sdk/ui";
-import { useEffect, useState, type ReactNode } from "react";
-import { listSecrets, pluginSettings, savePluginSettings, adapterList, adapterModels, loginSignal, testEnvironment, latestRevisionId, switchAdapter } from "./api.ts";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { listSecrets, pluginSettings, savePluginSettings, adapterList, adapterModels, loginSignal, testEnvironment, latestRevisionId, resumeTask, stopRun, switchAdapter } from "./api.ts";
 import type { AdapterSource } from "../core/adapter-transition.ts";
 import { isLocalCli, loginCheckReliable, parseAdapterList, parseLoginSignal, summarizeEnvironmentTest, type AdapterInfo, type CliTestSummary, type LoginSignal } from "../core/cli.ts";
 import { setField, setProviderField, toMinutes, toSeconds, toggleListItem } from "../core/form.ts";
@@ -41,6 +41,7 @@ type AgentRow = {
   currentBlocked: string | null;
   activeRuns: number;
   fallbacks: Array<{ providerId: string; eligible: boolean; reasons: string[] }>;
+  targets: Array<{ providerId: string; model: string; reason: string | null }>;
   recommendation: { kind: "failover" | "restore"; providerId: string; model: string | null; reason: string } | null;
   hold: string | null;
   lastSwitch: { at: string; fromProviderId: string | null; toProviderId: string; toModel: string | null; kind: string; automatic: boolean } | null;
@@ -64,6 +65,10 @@ type RecoveryStatus = {
   sourceAt: string; processStartedAt: string | null; progressAt: string | null;
   runId: string; evidence?: { action: string; at: string } | null;
   scheduledAt: string | null; secondsToStart: number | null; nextStartAt: string | null; nextProgressAt: string | null;
+};
+type RunningRun = {
+  runId: string; agentId: string; startedAt: string | null; adapterType: string | null;
+  issueId: string | null; identifier: string | null; title: string | null; canRestart: boolean; externalAction: boolean;
 };
 type LedgerEntry = { scopeKey: string; key: string; kind: string; summary: string; status: string; issueId: string | null; updatedAt: string; reference: string | null };
 type Plan = {
@@ -164,7 +169,7 @@ export function RouterPage() {
           <button key={id} role="tab" className="sr-tab" aria-selected={tab === id} onClick={() => setTab(id)}>{text}</button>
         ))}
       </div>
-      {tab === "agents" && data && <Agents data={data} onChanged={refreshAll} />}
+      {tab === "agents" && data && <Agents companyId={companyId} data={data} onChanged={refreshAll} />}
       {tab === "providers" && data && <Providers data={data} onChanged={refreshAll} />}
       {tab === "recovery" && <Recovery companyId={companyId} />}
       {tab === "activity" && <Activity events={events.data ?? []} />}
@@ -174,12 +179,193 @@ export function RouterPage() {
   );
 }
 
-function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) {
+/** Lets a person move agents to a model, after showing which running work it affects. */
+function SwitchDialog({ companyId, data, initial, onClose, onChanged }: { companyId: string; data: Overview; initial: string[]; onClose: () => void; onChanged: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  const navigation = useHostNavigation();
+  const planSwitch = usePluginAction("plan-switch");
+  const recordSwitch = usePluginAction("record-switch");
+  const running = usePluginData<RunningRun[]>("running-runs", { companyId });
+  const [picked, setPicked] = useState<string[]>(initial);
+  const [value, setValue] = useState("");
+  const [stop, setStop] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [results, setResults] = useState<Array<{ name: string; ok: boolean; text: string }> | null>(null);
+  useEffect(() => {
+    const dialog = ref.current;
+    if (dialog && !dialog.open) dialog.showModal();
+  }, []);
+
+  const agents = data.agents.filter((a) => picked.includes(a.agentId));
+  const [providerId, model] = value ? [value.slice(0, value.indexOf("|")), value.slice(value.indexOf("|") + 1)] : ["", ""];
+  const reasonFor = (a: AgentRow, p: string, m: string) => {
+    const option = a.targets.find((t) => t.providerId === p && t.model === m);
+    return option ? option.reason : "not available";
+  };
+  const optionReason = (p: string, m: string) => {
+    const reasons = agents.map((a) => reasonFor(a, p, m));
+    return reasons.length && reasons.every(Boolean) ? reasons[0] : null;
+  };
+  const movable = value ? agents.filter((a) => !reasonFor(a, providerId, model)) : [];
+  const skipped = value ? agents.filter((a) => reasonFor(a, providerId, model)) : [];
+  const affected = (running.data ?? []).filter((r) => (value ? movable : agents).some((a) => a.agentId === r.agentId));
+  const unsafe = affected.some((r) => r.externalAction);
+  const stopping = stop && !unsafe && affected.length > 0;
+  const agentName = (id: string) => data.agents.find((a) => a.agentId === id)?.name ?? id;
+  const providerName = data.providers.find((p) => p.id === providerId)?.displayName ?? providerId;
+
+  async function move(agent: AgentRow): Promise<string> {
+    const request = { agentId: agent.agentId, kind: "manual", targetProviderId: providerId, targetModel: model };
+    // Check the target before any run is stopped.
+    let plan = (await planSwitch(request)) as Plan;
+    const stopped: RunningRun[] = [];
+    let failure: unknown = null;
+    try {
+      if (stopping) {
+        for (const run of affected.filter((r) => r.agentId === agent.agentId)) {
+          await stopRun(run.runId);
+          stopped.push(run);
+        }
+        if (stopped.length) plan = (await planSwitch(request)) as Plan;
+      }
+      const restoreRevisionId = await latestRevisionId(agent.agentId).catch(() => null);
+      await switchAdapter(plan.source, plan.patch, null);
+      await recordSwitch({
+        agentId: agent.agentId, kind: "manual",
+        fromProviderId: plan.fromProviderId, toProviderId: plan.toProviderId, fromModel: plan.fromModel, toModel: plan.toModel,
+        restoreRevisionId, appliedRevisionId: await latestRevisionId(agent.agentId).catch(() => null),
+        reason: "chosen by hand",
+      });
+    } catch (err) {
+      failure = err;
+    }
+    // Resume stopped tasks even when the switch failed, so no work is left behind.
+    const notes: string[] = [];
+    for (const run of stopped) {
+      const task = run.identifier ?? run.title ?? "the stopped run";
+      if (!run.canRestart || !run.issueId) notes.push(`${task} was stopped and not restarted`);
+      else {
+        try {
+          await resumeTask(run.issueId, run.runId);
+          notes.push(`${task} restarted`);
+        } catch (err) {
+          notes.push(`${task} was stopped but could not be restarted (${err instanceof Error ? err.message : "error"}); use Retry on the task`);
+        }
+      }
+    }
+    if (failure) throw new Error([failure instanceof Error ? failure.message : "Switch failed", ...notes].join(". "));
+    const open = affected.filter((r) => r.agentId === agent.agentId).length - stopped.length;
+    if (open > 0) notes.push("the running task finishes on the old model first");
+    return [`now uses ${providerName} · ${plan.toModel}`, ...notes].join("; ");
+  }
+
+  async function confirm() {
+    const done: Array<{ name: string; ok: boolean; text: string }> = [];
+    for (const agent of movable) {
+      setBusy(agent.name);
+      try {
+        done.push({ name: agent.name, ok: true, text: await move(agent) });
+      } catch (err) {
+        done.push({ name: agent.name, ok: false, text: err instanceof Error ? err.message : "Switch failed" });
+      }
+    }
+    setBusy(null);
+    setResults(done);
+    onChanged();
+  }
+
+  return (
+    <dialog ref={ref} className="sr-dialog" aria-labelledby="sr-switch-title" onCancel={(e) => { if (busy) e.preventDefault(); }} onClose={onClose}>
+      <div className="sr-settings">
+        <h2 id="sr-switch-title">{results ? "Result" : "Switch model"}</h2>
+        {results ? (
+          <ul className="sr-plain">
+            {results.map((r) => <li key={r.name} className={r.ok ? "" : "sr-error"}><strong>{r.name}</strong> {r.ok ? r.text : `was not switched: ${r.text}`}</li>)}
+          </ul>
+        ) : <>
+          <fieldset className="sr-plain" disabled={busy !== null}>
+            <legend className="sr-label">Agents</legend>
+            <div className="sr-chips">
+              <button type="button" className="sr-btn" onClick={() => setPicked(picked.length === data.agents.length ? [] : data.agents.map((a) => a.agentId))}>{picked.length === data.agents.length ? "None" : "All"}</button>
+              {data.agents.map((a) => (
+                <label key={a.agentId} className="sr-chip" title={a.model ?? a.adapterType}>
+                  <input type="checkbox" checked={picked.includes(a.agentId)} onChange={(e) => setPicked(toggleListItem(picked, a.agentId, e.target.checked))} />{a.name}
+                </label>
+              ))}
+            </div>
+          </fieldset>
+          <label className="sr-field">
+            <span className="sr-label">New model</span>
+            <select value={value} disabled={busy !== null || !agents.length} onChange={(e) => setValue(e.target.value)}>
+              <option value="">Choose a model…</option>
+              {data.providers.filter((p) => p.enabled && !p.paid && p.models.length).map((p) => (
+                <optgroup key={p.id} label={p.displayName}>
+                  {p.models.map((m) => {
+                    const reason = optionReason(p.id, m);
+                    return <option key={m} value={`${p.id}|${m}`} disabled={Boolean(reason)}>{m}{reason ? ` (${reason.slice(0, 70)})` : ""}</option>;
+                  })}
+                </optgroup>
+              ))}
+            </select>
+          </label>
+          {skipped.length > 0 && (
+            <div className="sr-muted">Not switched:
+              <ul className="sr-plain">{skipped.map((a) => <li key={a.agentId}>{a.name}: {reasonFor(a, providerId, model)}</li>)}</ul>
+            </div>
+          )}
+          <div>
+            <div className="sr-label">Running now</div>
+            {running.error ? <p className="sr-error" role="alert">Running tasks could not be loaded. {running.error.message}</p>
+              : !running.data ? <p className="sr-muted">Loading…</p>
+              : !affected.length ? <p className="sr-muted">No running tasks are affected.</p>
+              : <ul className="sr-plain sr-running">
+                  {affected.map((r) => (
+                    <li key={r.runId}>
+                      <strong>{agentName(r.agentId)}</strong>{" "}
+                      {r.issueId && r.identifier ? <a {...navigation.linkProps(`/issues/${r.issueId}`)}>{r.identifier} · {r.title}</a> : r.title ?? "Run without a task"}
+                      <div className="sr-muted">
+                        since {fmt(r.startedAt)}{r.adapterType ? ` on ${r.adapterType}` : ""}
+                        {r.externalAction ? " · external action in progress" : stopping && !r.canRestart ? " · will not restart by itself" : ""}
+                      </div>
+                    </li>
+                  ))}
+                </ul>}
+          </div>
+          {affected.length > 0 && (
+            <div className="sr-choices" role="radiogroup" aria-label="Running tasks">
+              <label className={`sr-choice ${stopping ? "" : "sr-choice-on"}`}>
+                <input type="radio" name="sr-running" checked={!stopping} disabled={busy !== null} onChange={() => setStop(false)} />
+                <span><strong>Let them finish</strong><span className="sr-muted">They end on the old model. The next run uses the new one.</span></span>
+              </label>
+              <label className={`sr-choice ${stopping ? "sr-choice-on" : ""}`}>
+                <input type="radio" name="sr-running" checked={stopping} disabled={busy !== null || unsafe} onChange={() => setStop(true)} />
+                <span><strong>Stop and continue on the new model</strong><span className="sr-muted">{unsafe ? "Not possible while an external action is in progress." : "Unsaved work can be lost. Check the list first: a deployment, email or other external action may be cut off halfway, and only actions the agent recorded are detected here."}</span></span>
+              </label>
+            </div>
+          )}
+          <p className="sr-muted">The router keeps your choice. It moves an agent away only when the new model hits a limit, and back afterwards.</p>
+        </>}
+        <div className="sr-actions sr-dialog-actions">
+          {busy && <span className="sr-muted" role="status">Switching {busy}…</span>}
+          <button type="button" className="sr-btn" disabled={busy !== null} onClick={() => ref.current?.close()}>{results ? "Close" : "Cancel"}</button>
+          {!results && (
+            <button type="button" className="sr-btn sr-btn-primary" disabled={busy !== null || !movable.length || !running.data} onClick={confirm}>
+              {stopping ? `Stop ${affected.length} and switch ${movable.length}` : `Switch ${movable.length} agent${movable.length === 1 ? "" : "s"}`}
+            </button>
+          )}
+        </div>
+      </div>
+    </dialog>
+  );
+}
+
+function Agents({ companyId, data, onChanged }: { companyId: string; data: Overview; onChanged: () => void }) {
   const planSwitch = usePluginAction("plan-switch");
   const recordSwitch = usePluginAction("record-switch");
   const toast = usePluginToast();
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [switching, setSwitching] = useState<string[] | null>(null);
   const providerName = (id: string | null) => data.providers.find((p) => p.id === id)?.displayName ?? id ?? "unknown";
 
   const target = (providerId: string | null, model: string | null) => `${providerName(providerId)}${model ? ` · ${model}` : ""}`;
@@ -233,6 +419,11 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
         </p>
       )}
       {error && <p className="sr-error" role="alert">{error}</p>}
+      <div className="sr-row sr-toolbar">
+        <p className="sr-muted">Choose a model yourself for one or more agents.</p>
+        <button className="sr-btn sr-btn-primary" disabled={data.mode === "observe"} onClick={() => setSwitching(data.agents.map((a) => a.agentId))}>Switch all agents…</button>
+      </div>
+      {switching && <SwitchDialog companyId={companyId} data={data} initial={switching} onClose={() => setSwitching(null)} onChanged={onChanged} />}
       <div className="sr-table-wrap">
         <table>
           <thead>
@@ -245,7 +436,7 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
                 <td>{providerName(a.currentProviderId)}<div className="sr-muted">{a.adapterType}{a.model ? ` · ${a.model}` : ""}</div></td>
                 <td>
                   {a.activeRuns ? <span className="sr-pill sr-ok"><span className="sr-dot" />running</span> : a.currentBlocked ? <span className="sr-pill sr-bad"><span className="sr-dot" />{label(a.currentBlocked)}</span> : <span className="sr-muted">ready</span>}
-                  {a.lastSwitch && <div className="sr-muted">last switch {fmt(a.lastSwitch.at)}{a.lastSwitch.automatic ? " (automatic)" : ""}</div>}
+                  {a.lastSwitch && <div className="sr-muted">last switch {fmt(a.lastSwitch.at)}{a.lastSwitch.automatic ? " (automatic)" : a.lastSwitch.kind === "manual" ? " (chosen by hand)" : ""}</div>}
                 </td>
                 <td>
                   {a.fallbacks.length ? (
@@ -263,7 +454,8 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
                   {a.recommendation ? <>{a.recommendation.kind === "restore" ? "Restore" : "Switch to"} <strong>{target(a.recommendation.providerId, a.recommendation.model)}</strong><div className="sr-muted">{a.recommendation.reason}</div></> : <span className="sr-muted">—</span>}
                   {a.hold && <div className="sr-muted">On hold: {a.hold}</div>}
                 </td>
-                <td>
+                <td><div className="sr-actions">
+                  <button className="sr-btn" disabled={data.mode === "observe" || busy !== null} onClick={() => setSwitching([a.agentId])}>Change model…</button>
                   {a.recommendation && (
                     <button
                       className="sr-btn sr-btn-primary"
@@ -273,7 +465,7 @@ function Agents({ data, onChanged }: { data: Overview; onChanged: () => void }) 
                       {busy === a.agentId ? "Applying…" : a.recommendation.kind === "restore" ? "Restore" : "Switch"}
                     </button>
                   )}
-                </td>
+                </div></td>
               </tr>
             ))}
           </tbody>

@@ -52,6 +52,27 @@ export async function switchAdapter(source: AdapterSource, patch: SwitchPlan["pa
   await applyAdapterTransition((method, suffix, body) => request(method, agentPath(source.id) + suffix, body), source, patch, restoreRevisionId);
 }
 
+const ENDED = new Set(["succeeded", "failed", "cancelled", "timed_out", "interrupted"]);
+
+/** Stops a run as the signed-in user and waits until Paperclip confirms that it ended. */
+export async function stopRun(runId: string): Promise<void> {
+  const path = "/heartbeat-runs/" + encodeURIComponent(runId);
+  await request("POST", path + "/cancel", {});
+  for (let i = 0; i < 30; i++) {
+    const run = await request<{ status?: string } | null>("GET", path);
+    if (run?.status && ENDED.has(run.status)) return;
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+  }
+  throw new Error("Paperclip did not confirm within a minute that the run stopped.");
+}
+
+/** Paperclip's own Retry for a task whose last run is the given one. */
+export async function resumeTask(issueId: string, runId: string): Promise<void> {
+  const receipt = await request<{ accepted?: boolean } | null>("POST", "/issues/" + encodeURIComponent(issueId) + "/retry",
+    { idempotencyKey: crypto.randomUUID(), observedRunId: runId });
+  if (!receipt?.accepted) throw new Error("Paperclip did not accept the restart.");
+}
+
 /** Models Paperclip reports for an adapter (what the CLI supports, not what a subscription allows). */
 export async function adapterModels(companyId: string, adapterType: string): Promise<unknown> {
   return request<unknown>("GET", "/companies/" + encodeURIComponent(companyId) + "/adapters/" + encodeURIComponent(adapterType) + "/models");

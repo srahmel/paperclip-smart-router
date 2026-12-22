@@ -292,6 +292,64 @@ describe("automatic switching", () => {
   });
 });
 
+describe("manual switch", () => {
+  const manual = { companyId: COMPANY, kind: "manual" as const, restoreRevisionId: null, appliedRevisionId: null, actorUserId: "u", reason: "chosen by hand" };
+
+  it("allows a busy agent but refuses limited, unknown and missing targets", async () => {
+    const { service } = await autoService();
+    const agent = codexAgent(1, { status: "running" });
+    await service.recordRunStarted({ companyId: COMPANY, agentId: agent.id, runId: "live" }, agent);
+    const plan = await service.planSwitch({ agent, kind: "manual", targetProviderId: "claude", targetModel: "claude-opus-5-5" });
+    assert.deepEqual(plan.patch, { adapterType: "claude_local", adapterConfig: { model: "claude-opus-5-5" } });
+    await assert.rejects(service.planSwitch({ agent, kind: "failover", targetProviderId: "claude" }), /active run/);
+    await assert.rejects(service.planSwitch({ agent, kind: "manual" }), /Choose a provider/);
+    await assert.rejects(service.planSwitch({ agent, kind: "manual", targetProviderId: "claude", targetModel: "nope" }), /not enabled/);
+    await assert.rejects(service.planSwitch({ agent, kind: "manual", targetProviderId: "gemini", targetModel: "auto" }), /lacks required/);
+    await fail(service, codexAgent(2), "r1");
+    await assert.rejects(service.planSwitch({ agent: claudeAgent(1), kind: "manual", targetProviderId: "codex", targetModel: "gpt-6.2-sol" }), /not eligible/);
+    const targets = (await service.overview(COMPANY, [claudeAgent(1)])).agents[0].targets;
+    const reason = (model: string) => targets.find((t) => t.model === model)?.reason;
+    assert.equal(reason("claude-sonnet-5-5"), "already in use");
+    assert.equal(reason("claude-opus-5-5"), null);
+    assert.match(reason("gpt-6.2-sol") ?? "", /limited until/);
+    assert.match(reason("auto") ?? "", /connector_tools/);
+  });
+
+  it("keeps the choice against a configured preference and returns to it after a limit", async () => {
+    const { service, clock } = await autoService();
+    const prefer = (model: string) => service.config().then((c) => service.saveConfig({ ...c, agentPolicies: { [agentId(1)]: { preferredProvider: "codex", preferredModel: model } } }, "u"));
+    await prefer("gpt-6.2-sol");
+    const opus = onModel(codexAgent(1), "claude_local", "claude-opus-5-5");
+    assert.equal((await service.autoActions(COMPANY, [opus]))[0]?.kind, "restore");
+    await service.recordSwitch({ ...manual, agent: opus, fromProviderId: "codex", toProviderId: "claude", fromModel: "gpt-6.2-sol", toModel: "claude-opus-5-5" });
+    clock.advance(86_400);
+    assert.deepEqual(await service.autoActions(COMPANY, [opus]), []);
+
+    await fail(service, opus, "r1", { retryNotBefore: new Date(clock.t + 3_600_000).toISOString() });
+    const [away] = await service.autoActions(COMPANY, [opus]);
+    assert.equal(away.kind, "failover");
+    await service.recordSwitch({ ...manual, kind: "failover", agent: opus, fromProviderId: "claude", toProviderId: away.toProviderId, fromModel: "claude-opus-5-5", toModel: away.toModel, automatic: true, reason: away.reason });
+    clock.advance(5 * 3_600);
+    await service.tick();
+    const [back] = await service.autoActions(COMPANY, [onModel(opus, away.patch.adapterType, away.toModel)]);
+    assert.deepEqual([back?.kind, back?.toProviderId, back?.toModel], ["restore", "claude", "claude-opus-5-5"]);
+
+    // Editing the preference afterwards is the newer decision.
+    await service.recordSwitch({ ...manual, agent: opus, fromProviderId: "codex", toProviderId: "claude", toModel: "claude-opus-5-5" });
+    await prefer("gpt-5.6-sol");
+    clock.advance(3_600); // minimum interval before moving an agent back
+    assert.equal((await service.autoActions(COMPANY, [opus]))[0]?.toModel, "gpt-5.6-sol");
+  });
+
+  it("does not use up the automatic switch allowance", async () => {
+    const { service } = await autoService();
+    const agent = codexAgent(1);
+    for (let i = 0; i < 10; i++) await service.recordSwitch({ ...manual, agent, fromProviderId: "claude", toProviderId: "codex", toModel: "gpt-6.2-sol" });
+    await fail(service, agent, "r1");
+    assert.equal((await service.autoActions(COMPANY, [agent])).length, 1);
+  });
+});
+
 describe("configuration", () => {
   it("accepts auto mode and validates model preferences", () => {
     assert.equal(parseConfig({ ...defaultConfig(), mode: "auto" }).mode, "auto");

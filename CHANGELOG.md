@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 – 2026-12-22
+
+- Switch one, several or all agents by hand: choose provider and model from a dropdown, see the affected running tasks, then confirm. Models that cannot be used now are disabled with the reason.
+- Running tasks finish on the old model by default. Optionally stop them and restart their tasks on the new model. This is refused while an external action is in progress.
+- Keep a manual choice in automatic mode. The router leaves it only for a limit and returns to it afterwards; a later edit of the agent's preferred provider takes precedence.
+
 ## 0.7.21 – 2026-12-17
 
 - Check the original task for progress after host and router retries, and ignore stale provider schedules once the retry starts.

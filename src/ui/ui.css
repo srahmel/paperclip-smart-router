@@ -70,3 +70,11 @@
 .sr-advanced summary h2 { display: inline; }
 .sr-savebar { position: sticky; bottom: 0; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .75rem; padding: .75rem 1rem; border: 1px solid var(--border); border-radius: .75rem; background: var(--background); }
 .sr-nowrap { white-space: nowrap; }
+.sr-toolbar { margin: .75rem 0; }
+.sr-dialog { margin: auto; width: min(44rem, calc(100vw - 2rem)); max-height: calc(100vh - 4rem); overflow: auto; padding: 1.5rem; border: 1px solid var(--border); border-radius: .75rem; background: var(--background); color: var(--foreground); }
+.sr-dialog::backdrop { background: rgb(0 0 0 / .55); }
+.sr-dialog p { margin: 0; }
+.sr-dialog-actions { justify-content: flex-end; align-items: center; }
+.sr-plain { list-style: none; margin: 0; padding: 0; border: 0; display: grid; gap: .5rem; font-size: .875rem; }
+.sr-running { margin-top: .35rem; max-height: 14rem; overflow: auto; }
+.sr-running a { text-decoration: underline; }

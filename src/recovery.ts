@@ -3,7 +3,7 @@ import { modelOf } from "./core/config.ts";
 import type { AgentSnapshot } from "./core/service.ts";
 import { scoped, type RunResult } from "./run-feed.ts";
 
-const issueKey = `COALESCE(issue_id::text, native_issue_id::text,
+export const issueKey = `COALESCE(issue_id::text, native_issue_id::text,
   NULLIF(context_snapshot ->> 'issueId', ''), NULLIF(context_snapshot ->> 'taskId', ''))`;
 
 /** Match only known Claude aliases and require Paperclip's saved adapter for them. */

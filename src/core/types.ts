@@ -214,6 +214,12 @@ export interface AgentRoutingState {
   pendingRecoveryRetries: Record<string, { runId: string; requires: Capability[]; attemptedAt?: string }>;
   /** Where the agent ran before its first failover; restored when available. */
   home: HomeTarget | null;
+  /**
+   * When a person last chose the agent's model by hand. While set, the
+   * configured preferred provider no longer pulls the agent back. Cleared
+   * when that preference is edited.
+   */
+  manualAt?: string | null;
 }
 
 export interface HomeTarget {
@@ -228,6 +234,9 @@ export interface Target {
   model: string | null;
 }
 
+/** "manual": a person chose the target; the router treats it as the agent's new home. */
+export type SwitchKind = "failover" | "restore" | "manual";
+
 export interface SwitchRecord {
   at: string;
   fromProviderId: string | null;
@@ -240,7 +249,7 @@ export interface SwitchRecord {
   restoreRevisionId: string | null;
   /** Revision Paperclip created for this switch, when known. */
   appliedRevisionId: string | null;
-  kind: "failover" | "restore";
+  kind: SwitchKind;
   automatic: boolean;
   /** For a failover: whether the provider reported when the limit resets. */
   resetKnown?: boolean;

@@ -24,7 +24,7 @@ import { capabilityReasons, decide, decideTarget, effectivePolicy, sameTarget, t
 import { applyFailure, applySuccess, describeBlock, expireCooldowns, parseState, profileState, providerBlock, providerState, resetProvider, unavailability, type Unavailability } from "./state.ts";
 import { Mutex, type DocumentStore } from "./store.ts";
 import { buildSwitchPlan, PlanError, type SwitchPlan } from "./switch-plan.ts";
-import type { AgentRoutingState, Capability, FailureClassification, ProviderConfig, RouterConfig, RouterState, RoutingEvent, RunFeed, SwitchRecord, Target } from "./types.ts";
+import type { AgentRoutingState, Capability, FailureClassification, ProviderConfig, RouterConfig, RouterState, RoutingEvent, RunFeed, SwitchKind, SwitchRecord, Target } from "./types.ts";
 
 export interface AgentSnapshot {
   id: string;
@@ -131,7 +131,16 @@ export class RouterService {
   async saveConfig(raw: unknown, actorUserId: string | null): Promise<RouterConfig> {
     return this.mutex.run(async () => {
       const config = parseConfig(raw);
+      const before = (await this.config()).agentPolicies;
+      const preference = (p?: { preferredProvider?: string; preferredModel?: string }) => JSON.stringify([p?.preferredProvider ?? null, p?.preferredModel ?? null]);
       await this.deps.store.set(KEYS.config, config);
+      // An edited preference is newer than an earlier manual choice and wins.
+      const state = parseState(await this.deps.store.get(KEYS.state));
+      const released = Object.values(state.agents).filter((a) => a.manualAt && preference(before[a.agentId]) !== preference(config.agentPolicies[a.agentId]));
+      if (released.length) {
+        for (const a of released) a.manualAt = null;
+        await this.deps.store.set(KEYS.state, state);
+      }
       await this.emit({
         type: "config_changed",
         companyId: null,
@@ -551,7 +560,7 @@ export class RouterService {
   /** Where the agent should return to: an explicit preference, else where its first failover started. */
   private homeTarget(config: RouterConfig, a: AgentRoutingState | undefined, agentId: string): Target | null {
     const policy = config.agentPolicies[agentId];
-    if (policy?.preferredProvider) {
+    if (policy?.preferredProvider && !a?.manualAt) {
       const provider = config.providers.find((p) => p.id === policy.preferredProvider);
       return { providerId: policy.preferredProvider, model: policy.preferredModel ?? provider?.models[0] ?? null };
     }
@@ -609,6 +618,7 @@ export class RouterService {
       currentBlocked: blocked ? describeBlock(blocked) : null,
       activeRuns: a?.activeRunIds.length ?? 0,
       fallbacks,
+      targets: this.manualTargets(config, state, agent, a, now),
       recommendation,
       hold: recommendation ? this.switchHold(config, a, now, recommendation.kind) : null,
       decision,
@@ -617,6 +627,19 @@ export class RouterService {
       lastFailedRunId: a?.lastFailedRunId ?? null,
       lastFailedIssueId: a?.lastFailedIssueId ?? null,
     };
+  }
+
+  /** Every model a person can pick for this agent, with the reason when it cannot be used now. */
+  private manualTargets(config: RouterConfig, state: RouterState, agent: AgentSnapshot, a: AgentRoutingState | undefined, now: Date) {
+    const { requires } = effectivePolicy(config, agent.id, this.requirements(agent, a));
+    const here = this.current(config, agent);
+    return config.providers.filter((p) => !p.paid && p.enabled && p.models.length).flatMap((p) => p.models.map((model) => {
+      const blocked = providerBlock(state, p, now, model);
+      const reason = agent.hasManagedAiConnection ? "Paperclip manages this agent's AI connection"
+        : here?.provider.id === p.id && here.model === model ? "already in use"
+        : capabilityReasons(p, requires, agent.id)[0] ?? (blocked ? describeBlock(blocked) : null);
+      return { providerId: p.id, model, reason };
+    }));
   }
 
   /**
@@ -639,7 +662,8 @@ export class RouterService {
   private switchHold(config: RouterConfig, a: AgentRoutingState | undefined, now: Date, kind: "failover" | "restore"): string | null {
     if (!a?.switches.length) return null;
     const t = now.getTime();
-    const lastHour = a.switches.filter((s) => t - Date.parse(s.at) < 3_600_000).length;
+    // A person's own choices do not use up the router's allowance.
+    const lastHour = a.switches.filter((s) => s.kind !== "manual" && t - Date.parse(s.at) < 3_600_000).length;
     if (lastHour >= config.failover.maxSwitchesPerAgentPerHour) return `${lastHour} switches in the last hour`;
     if (kind === "restore") {
       const sinceLast = (t - Date.parse(a.switches.at(-1)!.at)) / 1000;
@@ -815,11 +839,17 @@ export class RouterService {
 
   // ------------------------------------------------------------------ switch
 
-  async planSwitch(input: { agent: AgentSnapshot; targetProviderId?: string; targetModel?: string | null; kind: "failover" | "restore" }): Promise<SwitchPlan & { kind: "failover" | "restore"; decision: RoutingDecision | null }> {
+  async planSwitch(input: { agent: AgentSnapshot; targetProviderId?: string; targetModel?: string | null; kind: SwitchKind }): Promise<SwitchPlan & { kind: SwitchKind; decision: RoutingDecision | null }> {
     const { config, state, budget } = await this.load();
     const now = this.now();
     if (config.mode === "observe") throw new PlanError("The router is in observe mode; switching is disabled.");
     const a = state.agents[input.agent.id];
+    // Paperclip loads the adapter when a run starts: a run in progress finishes on
+    // its own model, so a person may choose the next one meanwhile.
+    if (input.kind === "manual") {
+      if (!input.targetProviderId) throw new PlanError("Choose a provider and model.");
+      return { ...this.buildPlan(config, state, input.agent, input.targetProviderId, input.targetModel ?? null), kind: input.kind, decision: null };
+    }
     if (a?.activeRunIds.length || input.agent.status === "running") throw new PlanError("The agent has an active run. A running task is never interrupted to switch providers.");
     const hold = this.switchHold(config, a, now, input.kind);
     if (hold) throw new PlanError(`Switching is on hold to prevent flapping: ${hold}.`);
@@ -850,7 +880,7 @@ export class RouterService {
     toProviderId: string;
     fromModel?: string | null;
     toModel?: string | null;
-    kind: "failover" | "restore";
+    kind: SwitchKind;
     restoreRevisionId: string | null;
     appliedRevisionId?: string | null;
     actorUserId: string | null;
@@ -876,7 +906,11 @@ export class RouterService {
       };
       a.switches = [...a.switches, record].slice(-50);
       const to = { providerId: record.toProviderId, model: record.toModel };
-      if (input.kind === "failover" && !a.home && input.fromProviderId) {
+      if (input.kind === "manual") {
+        // The chosen model is the new home: nothing to return to until the next failover.
+        a.home = null;
+        a.manualAt = record.at;
+      } else if (input.kind === "failover" && !a.home && input.fromProviderId) {
         a.home = { providerId: input.fromProviderId, model: record.fromModel, revisionId: input.restoreRevisionId };
       } else if (input.kind === "restore" || sameTarget(a.home, to)) {
         a.home = null;
@@ -889,7 +923,7 @@ export class RouterService {
         agentId: input.agent.id,
         providerId: input.toProviderId,
         runId: null,
-        summary: `${input.agent.name ?? input.agent.id}: ${input.fromProviderId ?? "unknown"}${record.fromModel ? ` / ${record.fromModel}` : ""} → ${input.toProviderId}${record.toModel ? ` / ${record.toModel}` : ""}${record.automatic ? " (automatic)" : ""}`,
+        summary: `${input.agent.name ?? input.agent.id}: ${input.fromProviderId ?? "unknown"}${record.fromModel ? ` / ${record.fromModel}` : ""} → ${input.toProviderId}${record.toModel ? ` / ${record.toModel}` : ""}${record.automatic ? " (automatic)" : record.kind === "manual" ? " (chosen by hand)" : ""}`,
         detail: { ...record },
       });
       return record;

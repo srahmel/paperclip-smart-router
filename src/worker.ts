@@ -1,6 +1,6 @@
 import { definePlugin, runWorker, type PluginContext, type PluginHealthDiagnostics } from "@paperclipai/plugin-sdk";
 import { collectRuns, isScopeConflict, scoped, type RunResult } from "./run-feed.ts";
-import { getRecoveryRows, latestRecoveryRun, matchesRunAdapter, recoveryStatus } from "./recovery.ts";
+import { getRecoveryRows, issueKey, latestRecoveryRun, matchesRunAdapter, recoveryStatus } from "./recovery.ts";
 import { RecoveryChecks, matchesContinuation } from "./recovery-checks.ts";
 import { effectivePolicy } from "./core/select.ts";
 import { AdapterVerificationError } from "./core/adapter-transition.ts";
@@ -10,7 +10,7 @@ import { redactText } from "./core/redact.ts";
 import { isRoutingIncidentTask, RouterService, type AgentSnapshot } from "./core/service.ts";
 import type { DocumentStore } from "./core/store.ts";
 import { PlanError } from "./core/switch-plan.ts";
-import type { RoutingEvent } from "./core/types.ts";
+import type { RoutingEvent, SwitchKind } from "./core/types.ts";
 import { HostApi, HostApiError } from "./host-api.ts";
 import manifest, { JOB_MAINTENANCE, TOOL_BEGIN, TOOL_CHECK, TOOL_COMPLETE } from "./manifest.ts";
 
@@ -67,6 +67,8 @@ function str(params: Record<string, unknown>, key: string, re?: RegExp): string 
   if (typeof v !== "string" || !v || (re && !re.test(v))) throw new Error(`Invalid ${key}.`);
   return v;
 }
+
+const switchKind = (value: unknown): SwitchKind => (value === "restore" || value === "manual" ? value : "failover");
 
 /** Errors returned to the UI are redacted and never include stack traces. */
 function publicError(err: unknown): Error {
@@ -510,6 +512,31 @@ const plugin = definePlugin({
           issueId: issue.id, identifier: issue.identifier, agent: agent?.name ?? row.agentId };
       }))).filter((row) => row !== null);
     });
+    /** Runs a manual switch would leave on the old model, or stop. */
+    ctx.data.register("running-runs", async (params) => {
+      const companyId = str(params, "companyId", UUID);
+      const [rows, ledger] = await Promise.all([
+        scoped(() => ctx.db.query<{ runId: string; agentId: string; startedAt: string | null; adapterType: string | null; issueId: string | null }>(
+          `SELECT id AS "runId", agent_id AS "agentId", started_at AS "startedAt",
+                  runner_profile_json #>> '{adapterDispatch,adapterType}' AS "adapterType", ${issueKey} AS "issueId"
+             FROM public.heartbeat_runs WHERE company_id = $1 AND status = 'running'
+            ORDER BY started_at LIMIT 200`, [companyId])),
+        service.ledgerEntries(companyId),
+      ]);
+      return Promise.all(rows.map(async (row) => {
+        const issue = row.issueId && UUID.test(row.issueId) ? await scoped(() => ctx.issues.get(row.issueId!, companyId)) : null;
+        const chat = Boolean(issue?.conversationAgentId);
+        return {
+          ...row,
+          issueId: issue?.id ?? null,
+          identifier: chat ? null : issue?.identifier ?? null,
+          // Private conversations are listed without their subject.
+          title: chat ? "Chat conversation" : issue?.title ?? null,
+          canRestart: Boolean(issue && !chat && issue.assigneeAgentId === row.agentId && ["todo", "in_progress"].includes(issue.status)),
+          externalAction: ledger.some((e) => (e.runId === row.runId || (issue && e.issueId === issue.id)) && ["pending", "ambiguous"].includes(e.status)),
+        };
+      }));
+    });
     ctx.data.register("config", async () => service.config());
     ctx.data.register("ledger", async (params) => {
       const companyId = str(params, "companyId", UUID);
@@ -540,7 +567,7 @@ const plugin = definePlugin({
       if (!companyId) throw new Error("Company scope required.");
       const agent = await getAgent(str(params, "agentId", UUID), companyId);
       if (!agent) throw new Error("Agent not found.");
-      const kind = params.kind === "restore" ? "restore" : "failover";
+      const kind = switchKind(params.kind);
       const target = params.targetProviderId === undefined ? undefined : str(params, "targetProviderId", PROVIDER_ID);
       const targetModel = typeof params.targetModel === "string" && MODEL.test(params.targetModel) ? params.targetModel : null;
       await reconcileRunningRuns(companyId, [agent.id]);
@@ -562,7 +589,7 @@ const plugin = definePlugin({
         toProviderId: str(params, "toProviderId", PROVIDER_ID),
         fromModel: typeof params.fromModel === "string" && MODEL.test(params.fromModel) ? params.fromModel : null,
         toModel: typeof params.toModel === "string" && MODEL.test(params.toModel) ? params.toModel : null,
-        kind: params.kind === "restore" ? "restore" : "failover",
+        kind: switchKind(params.kind),
         restoreRevisionId,
         appliedRevisionId,
         actorUserId: userId,
