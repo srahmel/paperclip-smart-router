@@ -189,12 +189,22 @@ function SwitchDialog({ companyId, data, initial, onClose, onChanged }: { compan
   const [picked, setPicked] = useState<string[]>(initial);
   const [value, setValue] = useState("");
   const [stop, setStop] = useState(false);
+  const [stopIds, setStopIds] = useState<string[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
   const [results, setResults] = useState<Array<{ name: string; ok: boolean; text: string }> | null>(null);
   useEffect(() => {
     const dialog = ref.current;
     if (dialog && !dialog.open) dialog.showModal();
   }, []);
+  // Runs start and end while the dialog is open, so keep the list current until the person confirms.
+  const refreshRunning = useRef(running.refresh);
+  refreshRunning.current = running.refresh;
+  const polling = busy === null && results === null;
+  useEffect(() => {
+    if (!polling) return;
+    const timer = setInterval(() => refreshRunning.current(), 4_000);
+    return () => clearInterval(timer);
+  }, [polling]);
 
   const agents = data.agents.filter((a) => picked.includes(a.agentId));
   const [providerId, model] = value ? [value.slice(0, value.indexOf("|")), value.slice(value.indexOf("|") + 1)] : ["", ""];
@@ -209,6 +219,11 @@ function SwitchDialog({ companyId, data, initial, onClose, onChanged }: { compan
   const movable = value ? agents.filter((a) => !reasonFor(a, providerId, model)) : [];
   const skipped = value ? agents.filter((a) => reasonFor(a, providerId, model)) : [];
   const affected = (running.data ?? []).filter((r) => (value ? movable : agents).some((a) => a.agentId === r.agentId));
+  // "Stop" covers only the runs that were listed when it was chosen, never one that appeared since.
+  const affectedIds = affected.map((r) => r.runId).join(",");
+  useEffect(() => {
+    if (stop && affected.some((r) => !stopIds.includes(r.runId))) setStop(false);
+  }, [affectedIds, stop]);
   const unsafe = affected.some((r) => r.externalAction);
   const stopping = stop && !unsafe && affected.length > 0;
   const agentName = (id: string) => data.agents.find((a) => a.agentId === id)?.name ?? id;
@@ -338,7 +353,7 @@ function SwitchDialog({ companyId, data, initial, onClose, onChanged }: { compan
                 <span><strong>Let them finish</strong><span className="sr-muted">They end on the old model. The next run uses the new one.</span></span>
               </label>
               <label className={`sr-choice ${stopping ? "sr-choice-on" : ""}`}>
-                <input type="radio" name="sr-running" checked={stopping} disabled={busy !== null || unsafe} onChange={() => setStop(true)} />
+                <input type="radio" name="sr-running" checked={stopping} disabled={busy !== null || unsafe} onChange={() => { setStopIds(affected.map((r) => r.runId)); setStop(true); }} />
                 <span><strong>Stop and continue on the new model</strong><span className="sr-muted">{unsafe ? "Not possible while an external action is in progress." : "Unsaved work can be lost. Check the list first: a deployment, email or other external action may be cut off halfway, and only actions the agent recorded are detected here."}</span></span>
               </label>
             </div>

@@ -79,12 +79,12 @@ Key rotation: run the script again before the key expires; it binds the new secr
 
 1. On the **Agents** tab, click **Change model…** for one agent or **Switch all agents…**.
 2. Choose the new model. Unavailable models are disabled and show the reason, such as a limit or a missing capability.
-3. Check **Running now**. It lists each running task of the affected agents.
+3. Check **Running now**. It lists each running task of the affected agents. The list refreshes every few seconds. If another run appears after you chose to stop, the choice returns to **Let them finish**.
 4. Choose what happens to them and confirm:
    - **Let them finish** (default): the run ends on the old model and the next run uses the new one. Paperclip loads the model when a run starts.
    - **Stop and continue on the new model**: the router cancels the runs, switches, then uses Paperclip's Retry on their tasks. Unsaved work can be lost, and a deployment or other external action can be cut off halfway. Chats and runs without an active task are stopped but not restarted. The option is unavailable while the action ledger shows an external action in progress; actions an agent did not record there are not detected, so check the listed tasks first.
 
-The choice also holds in automatic mode. The router moves the agent away only when the new model hits a limit, and back once it is available. Editing the agent's preferred provider in Settings overrides an earlier manual choice. Manual switching is disabled in observe mode.
+The choice also holds in automatic mode. The router moves the agent away only when the new model hits a limit, and back once it is available. Editing the agent's preferred provider in Settings overrides an earlier manual choice. When a switch changes the CLI, the agent gets back the settings it last used with that CLI, such as its sandbox, tool limits and extra arguments. Manual switching is disabled in observe mode.
 
 ## Upgrade
 

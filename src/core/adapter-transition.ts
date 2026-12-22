@@ -42,6 +42,44 @@ function accessBindings(config: Json): Json {
   return bindings;
 }
 
+/** Fields Paperclip itself carries over, or that belong to the agent rather than to one CLI. */
+const AGENT_FIELD = /^(access\..*|env|cwd|model|promptTemplate|bootstrapPromptTemplate|instructions.*|agentsMdPath|paperclipSkillSync|graceSec|timeoutSec)$/;
+const hasRedaction = (value: unknown) => JSON.stringify(value)?.includes("***REDACTED***") ?? false;
+
+type Snapshot = { adapterType?: unknown; adapterConfig?: unknown } | null | undefined;
+type Revision = { createdAt?: unknown; beforeConfig?: Snapshot; afterConfig?: Snapshot };
+
+/** The agent's own settings from the last time it used this CLI, newest first. */
+function lastSettings(revisions: Revision[], adapterType: string): Json | null {
+  const time = (r: Revision) => Date.parse(String(r.createdAt)) || 0;
+  for (const revision of [...revisions].sort((a, b) => time(b) - time(a))) {
+    for (const snapshot of [revision.afterConfig, revision.beforeConfig]) {
+      if (snapshot?.adapterType === adapterType && isRecord(snapshot.adapterConfig)) return snapshot.adapterConfig;
+    }
+  }
+  return null;
+}
+
+const CODEX_BYPASS = ["dangerouslyBypassApprovalsAndSandbox", "dangerouslyBypassSandbox"] as const;
+
+/**
+ * Paperclip drops CLI-specific settings when the adapter type changes, and for Codex it
+ * then turns the sandbox bypass on. Send the agent's earlier settings for the target CLI
+ * so a switch neither loses its tool limits nor loosens its sandbox.
+ */
+export function carriedSettings(adapterType: string, current: Json, earlier: Json | null): Json {
+  const carried = Object.fromEntries(Object.entries(earlier ?? {}).filter(([key, value]) => !AGENT_FIELD.test(key) && !hasRedaction(value)));
+  if (adapterType === "codex_local") {
+    const restricted = current.dangerouslySkipPermissions === false;
+    const bypassed = CODEX_BYPASS.some((key) => carried[key] === true);
+    if (restricted && (bypassed || !CODEX_BYPASS.some((key) => key in carried))) {
+      delete carried.dangerouslyBypassSandbox;
+      carried.dangerouslyBypassApprovalsAndSandbox = false;
+    }
+  }
+  return carried;
+}
+
 const sameBindings = (left: Json, right: Json) => JSON.stringify(left) === JSON.stringify(right);
 
 export function isTransientRequestError(error: unknown): boolean {
@@ -85,12 +123,14 @@ export async function applyAdapterTransition(
   };
 
   let historicalHasAccess = false;
+  let earlier: Json | null | undefined;
   if (restoreRevisionId) {
     if (!UUID.test(restoreRevisionId)) throw new PlanError("Invalid revision id.");
-    const revision = await retryTransient(() => request<{ afterConfig?: { adapterConfig?: unknown } } | null>("GET", `/config-revisions/${restoreRevisionId}`));
+    const revision = await retryTransient(() => request<{ afterConfig?: { adapterType?: unknown; adapterConfig?: unknown } } | null>("GET", `/config-revisions/${restoreRevisionId}`));
     if (!isRecord(revision?.afterConfig?.adapterConfig)) {
       throw new PlanError("Paperclip did not return the configuration to restore.");
     }
+    if (revision.afterConfig.adapterType === patch.adapterType) earlier = revision.afterConfig.adapterConfig;
     historicalHasAccess = Object.keys(revision.afterConfig.adapterConfig).some((key) => key.startsWith("access."));
   }
 
@@ -99,13 +139,24 @@ export async function applyAdapterTransition(
     if (!sourceMatches(before)) throw new PlanError("The agent's provider or model changed. Refresh the router before switching.");
     const bindings = accessBindings(before.adapterConfig);
     const useRollback = !!restoreRevisionId && !historicalHasAccess && !Object.keys(bindings).length;
+    let carried: Json = {};
+    if (!useRollback && before.adapterType !== patch.adapterType) {
+      if (earlier === undefined) {
+        const revisions = await retryTransient(() => request<Revision[]>("GET", "/config-revisions"));
+        if (!Array.isArray(revisions)) throw new PlanError("Paperclip did not return the agent's configuration history. The switch could lose its CLI settings.");
+        earlier = lastSettings(revisions, patch.adapterType);
+      }
+      carried = carriedSettings(patch.adapterType, before.adapterConfig, earlier);
+    }
+    // Never report success when the stored sandbox bypass is looser than the one requested.
+    const bypassKept = (config: AgentConfiguration) => CODEX_BYPASS.every((key) => carried[key] !== false || config.adapterConfig[key] !== true);
     let saved: AgentConfiguration | null;
     try {
       saved = useRollback
         ? await request<AgentConfiguration | null>("POST", `/config-revisions/${restoreRevisionId}/rollback`, {})
         : await request<AgentConfiguration | null>("PATCH", "", {
             adapterType: patch.adapterType,
-            adapterConfig: { ...patch.adapterConfig, ...bindings },
+            adapterConfig: { ...carried, ...patch.adapterConfig, ...bindings },
             expectedConfigurationRevision: before.configurationRevision,
           });
     } catch (error) {
@@ -113,7 +164,7 @@ export async function applyAdapterTransition(
       if (!conflict && !isTransientRequestError(error)) throw error;
       const current = await readConfiguration().catch(() => { throw unverified(); });
       // A transport failure can arrive after commit. Check the result before retrying the write.
-      if (!conflict && targetMatches(current) && sameBindings(savedBindings(current), bindings)) return;
+      if (!conflict && targetMatches(current) && bypassKept(current) && sameBindings(savedBindings(current), bindings)) return;
       if (attempt === 2 || !sourceMatches(current) || (!conflict && current.configurationRevision !== before.configurationRevision)) {
         if (conflict) throw error;
         throw unverified();
@@ -122,7 +173,7 @@ export async function applyAdapterTransition(
       continue;
     }
 
-    const matches = (config: AgentConfiguration) => targetMatches(config) &&
+    const matches = (config: AgentConfiguration) => targetMatches(config) && bypassKept(config) &&
       sameBindings(savedBindings(config), bindings);
     const after = await readConfiguration().catch((error) => {
       if (isTransientRequestError(error) && isConfiguration(saved) && matches(saved)) return saved;

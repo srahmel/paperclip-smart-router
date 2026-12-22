@@ -411,11 +411,11 @@ describe("Paperclip API client", () => {
     const api = new HostApi("http://127.0.0.1:3100", async () => "test-key", async (url, init) => {
       calls.push(init.method);
       let data: unknown = { ...source, ...adapter, configurationRevision: revision };
-      if (url.endsWith(REV_HOME)) data = { afterConfig: { adapterConfig: { "access.REVOKED": old } } };
+      if (url.endsWith(REV_HOME)) data = { afterConfig: { adapterType: "codex_local", adapterConfig: { "access.REVOKED": old, dangerouslyBypassApprovalsAndSandbox: false, extraArgs: ["--limit"] } } };
       if (init.method === "PATCH") {
         const { expectedConfigurationRevision, ...next } = JSON.parse(init.body!);
         assert.equal(expectedConfigurationRevision, revision);
-        assert.deepEqual(next.adapterConfig, { model: "gpt-6.2-sol", "access.CURRENT": current });
+        assert.deepEqual(next.adapterConfig, { model: "gpt-6.2-sol", dangerouslyBypassApprovalsAndSandbox: false, extraArgs: ["--limit"], "access.CURRENT": current });
         adapter = next;
       }
       return { ok: true, status: 200, text: async () => JSON.stringify(data) };
@@ -445,7 +445,8 @@ describe("Paperclip API client", () => {
     let adapter = { adapterType: source.adapterType, adapterConfig: { model: source.model, "access.DEMO": binding } };
     let revision = "a".repeat(64);
     let writes = 0;
-    const api = new HostApi("http://127.0.0.1:3100", async () => "test-key", async (_url, init) => {
+    const api = new HostApi("http://127.0.0.1:3100", async () => "test-key", async (url, init) => {
+      if (url.endsWith("/config-revisions")) return { ok: true, status: 200, text: async () => "[]" };
       if (init.method === "PATCH") {
         const { expectedConfigurationRevision, ...next } = JSON.parse(init.body!);
         assert.equal(expectedConfigurationRevision, revision);
@@ -471,7 +472,8 @@ describe("Paperclip API client", () => {
     const patch = { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5-5" } };
     let committed = false;
     let writes = 0;
-    const api = new HostApi("http://127.0.0.1:3100", async () => "test-key", async (_url, init) => {
+    const api = new HostApi("http://127.0.0.1:3100", async () => "test-key", async (url, init) => {
+      if (url.endsWith("/config-revisions")) return { ok: true, status: 200, text: async () => "[]" };
       let data: unknown = initial;
       if (init.method === "PATCH") {
         writes++;
@@ -484,5 +486,54 @@ describe("Paperclip API client", () => {
     });
     await assert.rejects(api.switchAdapter(source, patch, null), /did not confirm the provider switch/);
     assert.equal(writes, 1);
+  });
+
+  // A fake Paperclip: drops CLI settings on an adapter change and turns the Codex bypass on when it is not given.
+  const fakePaperclip = (adapterType: string, adapterConfig: Record<string, unknown>, revisions: unknown) => {
+    const source = { id: agentId(1), companyId: COMPANY, adapterType, model: String(adapterConfig.model) };
+    let agent = { adapterType, adapterConfig };
+    let writes = 0;
+    const api = new HostApi("http://127.0.0.1:3100", async () => "test-key", async (url, init) => {
+      let data: unknown = null;
+      if (url.endsWith("/config-revisions")) data = revisions;
+      else {
+        if (init.method === "PATCH") {
+          writes++;
+          const next = JSON.parse(init.body!);
+          agent = { adapterType: next.adapterType, adapterConfig: { ...(next.adapterType === "codex_local" ? { dangerouslyBypassApprovalsAndSandbox: true } : {}), ...next.adapterConfig } };
+        }
+        data = { ...source, ...agent, configurationRevision: "a".repeat(64) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify(data) };
+    });
+    return { api, source, agent: () => agent, writes: () => writes };
+  };
+  const toCodex = { adapterType: "codex_local", adapterConfig: { model: "gpt-5.6-sol" } };
+
+  it("returns to a CLI with the agent's own sandbox, tool limits and effort", async () => {
+    const codex = { model: "gpt-6.2-sol", sandbox: true, dangerouslyBypassApprovalsAndSandbox: false, extraArgs: ["-c", "enabled_tools=[]"], modelReasoningEffort: "low",
+      cwd: "/old", env: { OLD: "1" }, command: "***REDACTED***", "access.OLD": { type: "secret_ref", secretId: REV_HOME } };
+    const claude = { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5-5" } };
+    const fake = fakePaperclip("claude_local", { model: "claude-sonnet-5-5" }, [
+      { createdAt: "2026-12-01T00:00:00Z", beforeConfig: null, afterConfig: { adapterType: "codex_local", adapterConfig: { model: "x", dangerouslyBypassApprovalsAndSandbox: true } } },
+      { createdAt: "2026-12-22T00:00:00Z", beforeConfig: { adapterType: "codex_local", adapterConfig: codex }, afterConfig: claude },
+    ]);
+    await fake.api.switchAdapter(fake.source, toCodex, null);
+    assert.deepEqual(fake.agent().adapterConfig, { model: "gpt-5.6-sol", sandbox: true, dangerouslyBypassApprovalsAndSandbox: false, extraArgs: ["-c", "enabled_tools=[]"], modelReasoningEffort: "low" });
+  });
+
+  it("never turns the Codex sandbox bypass on for an agent that is restricted now", async () => {
+    const earlier = [{ createdAt: "2026-12-01T00:00:00Z", afterConfig: { adapterType: "codex_local", adapterConfig: { model: "x", dangerouslyBypassSandbox: true } } }];
+    for (const revisions of [[], earlier]) {
+      const fake = fakePaperclip("claude_local", { model: "claude-sonnet-5-5", dangerouslySkipPermissions: false }, revisions);
+      await fake.api.switchAdapter(fake.source, toCodex, null);
+      assert.deepEqual(fake.agent().adapterConfig, { model: "gpt-5.6-sol", dangerouslyBypassApprovalsAndSandbox: false });
+    }
+  });
+
+  it("does not switch CLIs when the configuration history cannot be read", async () => {
+    const fake = fakePaperclip("claude_local", { model: "claude-sonnet-5-5" }, { error: "unavailable" });
+    await assert.rejects(fake.api.switchAdapter(fake.source, toCodex, null), /configuration history/);
+    assert.equal(fake.writes(), 0);
   });
 });

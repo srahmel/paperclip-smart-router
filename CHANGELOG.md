@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.1 – 2026-12-22
+
+- Keep the agent's own CLI settings when a switch changes the CLI. Paperclip drops them and turns the Codex sandbox bypass on when it is not given, so a manual switch back, or an automatic return for an agent with API-only access bindings, lost tool limits and could loosen the sandbox. The router now sends the settings from the agent's last use of that CLI and refuses to switch if the history cannot be read.
+- Keep the list of running tasks in the switch dialog current. It was loaded only when the dialog opened, so a task that started afterwards was missing.
+- Fall back to **Let them finish** when another run appears after **Stop and continue** was chosen, so nothing unseen is stopped.
+
 ## 0.8.0 – 2026-12-22
 
 - Switch one, several or all agents by hand: choose provider and model from a dropdown, see the affected running tasks, then confirm. Models that cannot be used now are disabled with the reason.
