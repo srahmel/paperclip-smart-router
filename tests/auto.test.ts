@@ -489,7 +489,7 @@ describe("Paperclip API client", () => {
   });
 
   // A fake Paperclip: drops CLI settings on an adapter change and turns the Codex bypass on when it is not given.
-  const fakePaperclip = (adapterType: string, adapterConfig: Record<string, unknown>, revisions: unknown) => {
+  const fakePaperclip = (adapterType: string, adapterConfig: Record<string, unknown>, revisions: unknown, dropped: string[] = []) => {
     const source = { id: agentId(1), companyId: COMPANY, adapterType, model: String(adapterConfig.model) };
     let agent = { adapterType, adapterConfig };
     let writes = 0;
@@ -501,6 +501,7 @@ describe("Paperclip API client", () => {
           writes++;
           const next = JSON.parse(init.body!);
           agent = { adapterType: next.adapterType, adapterConfig: { ...(next.adapterType === "codex_local" ? { dangerouslyBypassApprovalsAndSandbox: true } : {}), ...next.adapterConfig } };
+          for (const key of dropped) delete agent.adapterConfig[key];
         }
         data = { ...source, ...agent, configurationRevision: "a".repeat(64) };
       }
@@ -527,8 +528,27 @@ describe("Paperclip API client", () => {
     for (const revisions of [[], earlier]) {
       const fake = fakePaperclip("claude_local", { model: "claude-sonnet-5-5", dangerouslySkipPermissions: false }, revisions);
       await fake.api.switchAdapter(fake.source, toCodex, null);
-      assert.deepEqual(fake.agent().adapterConfig, { model: "gpt-5.6-sol", dangerouslyBypassApprovalsAndSandbox: false });
+      assert.deepEqual(fake.agent().adapterConfig, { model: "gpt-5.6-sol", dangerouslySkipPermissions: false, dangerouslyBypassApprovalsAndSandbox: false });
     }
+  });
+
+  it("keeps an explicit Claude permission restriction on every switch", async () => {
+    const toClaude = { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5-5" } };
+    const looser = [{ createdAt: "2026-12-01T00:00:00Z", afterConfig: { adapterType: "claude_local", adapterConfig: { model: "x", dangerouslySkipPermissions: true } } }];
+    for (const revisions of [[], looser]) {
+      const fake = fakePaperclip("codex_local", { model: "gpt-5.6-sol", dangerouslySkipPermissions: false }, revisions);
+      await fake.api.switchAdapter(fake.source, toClaude, null);
+      assert.deepEqual(fake.agent().adapterConfig, { model: "claude-sonnet-5-5", dangerouslySkipPermissions: false });
+    }
+    // An agent without the setting keeps Paperclip's default.
+    const open = fakePaperclip("codex_local", { model: "gpt-5.6-sol" }, []);
+    await open.api.switchAdapter(open.source, toClaude, null);
+    assert.deepEqual(open.agent().adapterConfig, { model: "claude-sonnet-5-5" });
+  });
+
+  it("does not confirm a switch to Claude that lost the permission restriction", async () => {
+    const fake = fakePaperclip("codex_local", { model: "gpt-5.6-sol", dangerouslySkipPermissions: false }, [], ["dangerouslySkipPermissions"]);
+    await assert.rejects(fake.api.switchAdapter(fake.source, { adapterType: "claude_local", adapterConfig: { model: "claude-sonnet-5-5" } }, null), /did not confirm the provider switch/);
   });
 
   it("does not switch CLIs when the configuration history cannot be read", async () => {

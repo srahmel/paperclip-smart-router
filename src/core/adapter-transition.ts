@@ -65,12 +65,14 @@ const CODEX_BYPASS = ["dangerouslyBypassApprovalsAndSandbox", "dangerouslyBypass
 /**
  * Paperclip drops CLI-specific settings when the adapter type changes, and for Codex it
  * then turns the sandbox bypass on. Send the agent's earlier settings for the target CLI
- * so a switch neither loses its tool limits nor loosens its sandbox.
+ * so a switch neither loses its tool limits nor loosens its sandbox. An explicit Claude
+ * permission restriction follows the agent to every CLI, so it also survives a detour.
  */
 export function carriedSettings(adapterType: string, current: Json, earlier: Json | null): Json {
   const carried = Object.fromEntries(Object.entries(earlier ?? {}).filter(([key, value]) => !AGENT_FIELD.test(key) && !hasRedaction(value)));
+  const restricted = current.dangerouslySkipPermissions === false;
+  if (restricted) carried.dangerouslySkipPermissions = false;
   if (adapterType === "codex_local") {
-    const restricted = current.dangerouslySkipPermissions === false;
     const bypassed = CODEX_BYPASS.some((key) => carried[key] === true);
     if (restricted && (bypassed || !CODEX_BYPASS.some((key) => key in carried))) {
       delete carried.dangerouslyBypassSandbox;
@@ -148,8 +150,10 @@ export async function applyAdapterTransition(
       }
       carried = carriedSettings(patch.adapterType, before.adapterConfig, earlier);
     }
-    // Never report success when the stored sandbox bypass is looser than the one requested.
-    const bypassKept = (config: AgentConfiguration) => CODEX_BYPASS.every((key) => carried[key] !== false || config.adapterConfig[key] !== true);
+    // Never report success when the stored permissions are looser than the ones requested.
+    // Claude skips permission prompts unless the setting is explicitly false.
+    const limitsKept = (config: AgentConfiguration) => CODEX_BYPASS.every((key) => carried[key] !== false || config.adapterConfig[key] !== true) &&
+      (patch.adapterType !== "claude_local" || carried.dangerouslySkipPermissions !== false || config.adapterConfig.dangerouslySkipPermissions === false);
     let saved: AgentConfiguration | null;
     try {
       saved = useRollback
@@ -164,7 +168,7 @@ export async function applyAdapterTransition(
       if (!conflict && !isTransientRequestError(error)) throw error;
       const current = await readConfiguration().catch(() => { throw unverified(); });
       // A transport failure can arrive after commit. Check the result before retrying the write.
-      if (!conflict && targetMatches(current) && bypassKept(current) && sameBindings(savedBindings(current), bindings)) return;
+      if (!conflict && targetMatches(current) && limitsKept(current) && sameBindings(savedBindings(current), bindings)) return;
       if (attempt === 2 || !sourceMatches(current) || (!conflict && current.configurationRevision !== before.configurationRevision)) {
         if (conflict) throw error;
         throw unverified();
@@ -173,7 +177,7 @@ export async function applyAdapterTransition(
       continue;
     }
 
-    const matches = (config: AgentConfiguration) => targetMatches(config) && bypassKept(config) &&
+    const matches = (config: AgentConfiguration) => targetMatches(config) && limitsKept(config) &&
       sameBindings(savedBindings(config), bindings);
     const after = await readConfiguration().catch((error) => {
       if (isTransientRequestError(error) && isConfiguration(saved) && matches(saved)) return saved;

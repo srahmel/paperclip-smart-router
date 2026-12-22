@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.3 – 2026-12-22
+
+- Keep an explicit `dangerouslySkipPermissions: false` when a switch changes the CLI. It was dropped on the way to Claude, which then ran without permission prompts. The router now sends it with every CLI change and does not confirm a switch to Claude that lost it. Agents that never had this setting still use Paperclip's default on Claude, which is to skip the prompts.
+
 ## 0.8.2 – 2026-12-22
 
 - Wait up to five minutes for a stopped run to end. The dialog gave up after one minute, which left the stopped task without a restart when a CLI shut down slowly.
